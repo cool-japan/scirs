@@ -12,7 +12,7 @@
 //! - Isoparametric mapping for curved elements
 //! - Exponential convergence for smooth solutions
 
-use scirs2_core::ndarray::{s, Array1, Array2, Array3, ArrayView1};
+use scirs2_core::ndarray::{Array1, Array2};
 use std::time::Instant;
 
 use crate::pde::spectral::{legendre_diff_matrix, legendre_points};
@@ -102,7 +102,7 @@ impl SpectralElementMesh2D {
         let n = order + 1;
 
         // Generate Gauss-Lobatto-Legendre points in 1D (scaled to [0, 1])
-        let (xi_pts_, weights) = legendre_points(n);
+        let (xi_pts_, _) = legendre_points(n);
         let xi = (xi_pts_ + 1.0) * 0.5;
 
         // Create elements and nodes
@@ -110,62 +110,19 @@ impl SpectralElementMesh2D {
         let mut nodes = Vec::new();
         let mut boundary_nodes = Vec::new();
 
-        // Global node counter
-        let mut node_count = 0;
-
-        // Temporary global node indices for each element
-        let mut global_indices = Array2::<usize>::zeros((nx * n - (nx - 1), ny * n - (ny - 1)));
-
-        // First, create all nodes and assign global indices
-        for j in 0..(ny * n - (ny - 1)) {
-            for i in 0..(nx * n - (nx - 1)) {
-                // Determine if this is an element edge or interior node
-                let _is_edge = i % n == 0
-                    || i == nx * n - (nx - 1) - 1
-                    || j % n == 0
-                    || j == ny * n - (ny - 1) - 1;
-
-                // Compute physical coordinates
-                let x_idx = i / n; // Element index in x direction
-                let y_idx = j / n; // Element index in y direction
-
-                let local_i = i % n; // Local index within element
-                let local_j = j % n;
-
-                // Handle shared nodes between elements
-                if (local_i == 0 && x_idx > 0) || (local_j == 0 && y_idx > 0) {
-                    // This node is shared with a previous element
-                    // Skip node creation but still assign the global index
-                    if local_i == 0 && local_j == 0 && x_idx > 0 && y_idx > 0 {
-                        // Corner node shared by 4 elements
-                        global_indices[[i, j]] = global_indices[[i - n + 1, j - n + 1]];
-                    } else if local_i == 0 && x_idx > 0 {
-                        // Edge node shared horizontally
-                        global_indices[[i, j]] = global_indices[[i - n + 1, j]];
-                    } else if local_j == 0 && y_idx > 0 {
-                        // Edge node shared vertically
-                        global_indices[[i, j]] = global_indices[[i, j - n + 1]];
-                    }
-                    continue;
+        // The nodes of all elements form a grid, whose points on the edges belong to several elements.
+        let (columns, rows) = (nx * order + 1, ny * order + 1);
+        let along =
+            |start: f64, size: f64, k: usize| start + ((k / order) as f64 + xi[k % order]) * size;
+        for j in 0..rows {
+            for i in 0..columns {
+                if i == 0 || i + 1 == columns || j == 0 || j + 1 == rows {
+                    boundary_nodes.push((nodes.len(), BoundaryConditionType::Dirichlet));
                 }
-
-                // Map to physical coordinates using element index and local coordinates
-                let x = x_min + (x_idx as f64 + xi[local_i]) * dx;
-                let y = y_min + (y_idx as f64 + xi[local_j]) * dy;
-
-                // Create node and store index
-                nodes.push((x, y));
-                global_indices[[i, j]] = node_count;
-
-                // Add to boundary nodes if on the domain boundary
-                if i == 0 || i == nx * n - (nx - 1) - 1 || j == 0 || j == ny * n - (ny - 1) - 1 {
-                    let bc_type = BoundaryConditionType::Dirichlet; // Default, will be updated later
-                    boundary_nodes.push((node_count, bc_type));
-                }
-
-                node_count += 1;
+                nodes.push((along(x_min, dx, i), along(y_min, dy, j)));
             }
         }
+        let node_count = nodes.len();
 
         // Initialize global to local mapping
         let mut global_to_local = vec![Vec::new(); node_count];
@@ -191,7 +148,7 @@ impl SpectralElementMesh2D {
                         let global_i = ex * (n - 1) + i;
                         let global_j = ey * (n - 1) + j;
 
-                        let idx = global_indices[[global_i, global_j]];
+                        let idx = global_j * (nx * order + 1) + global_i;
                         node_indices.push(idx);
 
                         // Update global to local mapping
@@ -244,6 +201,8 @@ impl SpectralElementMesh2D {
 
     /// Update the boundary conditions on the mesh
     ///
+    /// A corner between a side with a Dirichlet condition and another side belongs to the former.
+    ///
     /// # Arguments
     ///
     /// * `boundary_conditions` - Vector of boundary conditions to apply
@@ -255,94 +214,61 @@ impl SpectralElementMesh2D {
         &mut self,
         boundary_conditions: &[BoundaryCondition<f64>],
     ) -> PDEResult<()> {
-        // Map boundary _conditions to mesh boundary nodes
-        for bc in boundary_conditions {
-            let nodes_to_update = match bc.location {
-                BoundaryLocation::Lower => match bc.dimension {
-                    0 => self
-                        .boundary_nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (idx, _))| self.nodes[*idx].0 < 1e-10)
-                        .map(|(i_, _)| i_)
-                        .collect::<Vec<_>>(),
-                    1 => self
-                        .boundary_nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (idx, _))| self.nodes[*idx].1 < 1e-10)
-                        .map(|(i_, _)| i_)
-                        .collect::<Vec<_>>(),
-                    _ => {
-                        return Err(PDEError::DomainError(format!(
-                            "Invalid dimension: {}",
-                            bc.dimension
-                        )))
-                    }
-                },
-                BoundaryLocation::Upper => match bc.dimension {
-                    0 => self
-                        .boundary_nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (idx, _))| (self.nodes[*idx].0 - 1.0).abs() < 1e-10)
-                        .map(|(i_, _)| i_)
-                        .collect::<Vec<_>>(),
-                    1 => self
-                        .boundary_nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (idx, _))| (self.nodes[*idx].1 - 1.0).abs() < 1e-10)
-                        .map(|(i_, _)| i_)
-                        .collect::<Vec<_>>(),
-                    _ => {
-                        return Err(PDEError::DomainError(format!(
-                            "Invalid dimension: {}",
-                            bc.dimension
-                        )))
-                    }
-                },
-            };
-
-            // Update boundary node types
-            for node_idx in nodes_to_update {
-                self.boundary_nodes[node_idx].1 = bc.bc_type;
-            }
-
-            // Update element boundary edges
+        if let Some(bc) = boundary_conditions.iter().find(|bc| bc.dimension > 1) {
+            return Err(PDEError::DomainError(format!(
+                "Invalid dimension: {}",
+                bc.dimension
+            )));
+        }
+        // Dirichlet conditions come last, so that they stay at the corners.
+        let (fixed, natural): (Vec<_>, Vec<_>) = boundary_conditions
+            .iter()
+            .partition(|bc| bc.bc_type == BoundaryConditionType::Dirichlet);
+        let mut kinds = vec![None; self.num_nodes];
+        for bc in natural.into_iter().chain(fixed) {
+            let side = side(bc);
             for element in &mut self.elements {
-                for (_, _, bc_type) in &mut element.boundary_edges {
-                    if let Some(ref mut bc_type_val) = bc_type {
-                        // Check if this boundary edge is on the specified boundary
-                        let edge_matches = match bc.location {
-                            BoundaryLocation::Lower => match bc.dimension {
-                                0 => element.vertices[0].0 < 1e-10 && element.vertices[3].0 < 1e-10,
-                                1 => element.vertices[0].1 < 1e-10 && element.vertices[1].1 < 1e-10,
-                                _ => false,
-                            },
-                            BoundaryLocation::Upper => match bc.dimension {
-                                0 => {
-                                    (element.vertices[1].0 - 1.0).abs() < 1e-10
-                                        && (element.vertices[2].0 - 1.0).abs() < 1e-10
-                                }
-                                1 => {
-                                    (element.vertices[2].1 - 1.0).abs() < 1e-10
-                                        && (element.vertices[3].1 - 1.0).abs() < 1e-10
-                                }
-                                _ => false,
-                            },
-                        };
-
-                        if edge_matches {
-                            *bc_type_val = bc.bc_type;
-                        }
+                let nodes = edge_nodes(side, self.order.0);
+                for (_, _, kind) in element
+                    .boundary_edges
+                    .iter_mut()
+                    .filter(|edge| (edge.0, edge.1) == side)
+                {
+                    *kind = Some(bc.bc_type);
+                    for local in &nodes {
+                        kinds[element.node_indices[*local]] = Some(bc.bc_type);
                     }
                 }
             }
         }
-
+        for (node, kind) in &mut self.boundary_nodes {
+            *kind = kinds[*node].unwrap_or(*kind);
+        }
         Ok(())
     }
+}
+
+/// The corners of an element that bound its edge on the side of a condition
+fn side(bc: &BoundaryCondition<f64>) -> (usize, usize) {
+    match (bc.dimension, bc.location) {
+        (0, BoundaryLocation::Lower) => (0, 3),
+        (0, BoundaryLocation::Upper) => (1, 2),
+        (_, BoundaryLocation::Lower) => (0, 1),
+        (_, BoundaryLocation::Upper) => (2, 3),
+    }
+}
+
+/// Local indices of the nodes on an edge
+fn edge_nodes(side: (usize, usize), order: usize) -> Vec<usize> {
+    let n = order + 1;
+    (0..n)
+        .map(|k| match side {
+            (0, 3) => k * n,
+            (1, 2) => k * n + order,
+            (0, 1) => k,
+            _ => order * n + k,
+        })
+        .collect()
 }
 
 /// Options for spectral element methods
@@ -412,6 +338,10 @@ pub struct SpectralElementResult {
 /// 2D Poisson solver using spectral element method
 ///
 /// Solves: ∇²u = f(x,y) with appropriate boundary conditions
+///
+/// The derivative in Neumann and Robin conditions is that along the axis, `∂u/∂x` or `∂u/∂y`, on
+/// both sides of the domain, as in the finite difference solvers. On a side without a condition,
+/// u is zero.
 pub struct SpectralElementPoisson2D {
     /// Computational domain
     domain: Domain,
@@ -512,394 +442,195 @@ impl SpectralElementPoisson2D {
         )?;
 
         // Set boundary conditions
-        mesh.set_boundary_conditions(&self.boundary_conditions)?;
+        let conditions = self
+            .boundary_conditions
+            .iter()
+            .map(|bc| match bc.coefficients {
+                // Without the derivative, it is a Dirichlet condition.
+                Some([a, b, c]) if bc.bc_type == BoundaryConditionType::Robin && b == 0.0 => {
+                    if a == 0.0 {
+                        return Err(PDEError::BoundaryConditions(
+                            "A Robin condition needs a or b not zero".to_string(),
+                        ));
+                    }
+                    Ok(BoundaryCondition {
+                        bc_type: BoundaryConditionType::Dirichlet,
+                        value: c / a,
+                        ..bc.clone()
+                    })
+                }
+                _ => Ok(bc.clone()),
+            })
+            .collect::<PDEResult<Vec<_>>>()?;
+        mesh.set_boundary_conditions(&conditions)?;
 
-        // --- Local operations within each element ---
-
-        // Create differentiation matrices for reference element [-1, 1]²
-        let n = self.options.order + 1;
-        let d1_ref = legendre_diff_matrix(n);
-
-        // Reference Gauss-Lobatto-Legendre points and weights
+        let order = self.options.order;
+        let n = order + 1;
+        let derivative = legendre_diff_matrix(n);
         let (xi, w) = legendre_points(n);
+        // Integrals of the products of derivatives on [-1, 1]
+        let products = Array2::from_shape_fn((n, n), |(i, k)| {
+            (0..n)
+                .map(|q| w[q] * derivative[[q, i]] * derivative[[q, k]])
+                .sum::<f64>()
+        });
 
-        // Create stiffness and mass matrix for each element
-        let mut element_stiffness = vec![Array2::<f64>::zeros((n * n, n * n)); mesh.elements.len()];
-        let mut element_mass = vec![Array2::<f64>::zeros((n * n, n * n)); mesh.elements.len()];
-        let mut element_load = vec![Array1::<f64>::zeros(n * n); mesh.elements.len()];
+        // The nodes are numbered line by line, so that the nodes of an element are at most
+        // `width` apart. `matrix[i][width + j - i]` belongs to the row i and the column j.
+        let size = mesh.num_nodes;
+        let width = order * (self.options.nx * order + 1) + order;
+        let mut matrix = vec![vec![0.0; 2 * width + 1]; size];
+        let mut load = Array1::<f64>::zeros(size);
 
-        for (e_idx, element) in mesh.elements.iter().enumerate() {
-            // Element vertices
-            let vertices = element.vertices;
-
-            // Element size
-            let dx = vertices[1].0 - vertices[0].0;
-            let dy = vertices[3].1 - vertices[0].1;
-
-            // Jacobian determinant (assuming rectangular elements)
-            let j_det = (dx * dy) / 4.0;
-
-            // Scaled differentiation matrices for physical element
-            let d1_x = d1_ref.mapv(|val| val * 2.0 / dx);
-            let d1_y = d1_ref.mapv(|val| val * 2.0 / dy);
-
-            // Precompute tensor products for efficiency
-            let mut dx_tensor = Array3::<f64>::zeros((n, n, n * n));
-            let mut dy_tensor = Array3::<f64>::zeros((n, n, n * n));
-
+        // ∫ ∇u ∇v = -∫ f v + ∮ v ∂u/∂n
+        for element in &mesh.elements {
+            let corner = element.vertices[0];
+            let half = [
+                (element.vertices[1].0 - corner.0) / 2.0,
+                (element.vertices[3].1 - corner.1) / 2.0,
+            ];
+            let node = |i: usize, j: usize| element.node_indices[j * n + i];
             for j in 0..n {
                 for i in 0..n {
-                    let _node = j * n + i;
-
-                    // Fill tensor products
+                    let row = node(i, j);
+                    let x = corner.0 + (xi[i] + 1.0) * half[0];
+                    let y = corner.1 + (xi[j] + 1.0) * half[1];
+                    load[row] -= (self.source_term)(x, y) * w[i] * w[j] * half[0] * half[1];
                     for k in 0..n {
-                        // First pattern: dx_tensor[[i, j, k * n..(k + 1) * n]]
-                        dx_tensor
-                            .slice_mut(s![i, j, k * n..(k + 1) * n])
-                            .assign(&d1_x.slice(s![k, ..]));
-                        dy_tensor.slice_mut(s![i, j, k * n..(k + 1) * n]).fill(0.0);
-                    }
-
-                    // Second pattern: tensors at indices from k to n*n
-                    for k in 0..n {
-                        for idx in k..(n * n) {
-                            if idx % n == k {
-                                dx_tensor[[i, j, idx]] = 0.0;
-                                dy_tensor[[i, j, idx]] = d1_y[[k, idx / n]];
-                            }
-                        }
+                        matrix[row][width + node(k, j) - row] +=
+                            products[[i, k]] * w[j] * half[1] / half[0];
+                        matrix[row][width + node(i, k) - row] +=
+                            products[[j, k]] * w[i] * half[0] / half[1];
                     }
                 }
             }
-
-            // Compute element stiffness matrix: K_{ij} = ∫∫ (∇φ_i ⋅ ∇φ_j) dxdy
-            for i in 0..n * n {
-                for j in 0..n * n {
-                    // For Poisson equation: stiffness = integral of gradient dot product
-                    let mut stiffness_val = 0.0;
-
-                    for ni in 0..n {
-                        for nj in 0..n {
-                            // Compute ∇φ_i ⋅ ∇φ_j at quadrature point (ξ_ni, ξ_nj)
-                            let dx_i = dx_tensor[[ni, nj, i]];
-                            let dy_i = dy_tensor[[ni, nj, i]];
-                            let dx_j = dx_tensor[[ni, nj, j]];
-                            let dy_j = dy_tensor[[ni, nj, j]];
-
-                            // Gradient dot product: ∇φ_i ⋅ ∇φ_j
-                            let grad_dot = dx_i * dx_j + dy_i * dy_j;
-
-                            // Integrate with quadrature weights
-                            stiffness_val += grad_dot * w[ni] * w[nj] * j_det;
-                        }
-                    }
-
-                    element_stiffness[e_idx][[i, j]] = stiffness_val;
+            for bc in &conditions {
+                let side = side(bc);
+                if !element
+                    .boundary_edges
+                    .iter()
+                    .any(|edge| (edge.0, edge.1) == side)
+                {
+                    continue;
                 }
-            }
-
-            // Compute element mass matrix: M_{ij} = ∫∫ φ_i φ_j dxdy
-            for i in 0..n * n {
-                for j in 0..n * n {
-                    // For mass matrix: just the integral of basis function products
-                    let mut mass_val = 0.0;
-
-                    // Which local nodes do i and j correspond to?
-                    let i_local = (i % n, i / n);
-                    let _j_local = (j % n, j / n);
-
-                    // Mass matrix has nice tensor product structure for Lagrange polynomials
-                    // If nodes are far apart, the integral is zero (orthogonality)
-                    if i == j {
-                        // Diagonal element - we can use the quadrature weights directly
-                        mass_val = w[i_local.0] * w[i_local.1] * j_det;
-                    }
-
-                    element_mass[e_idx][[i, j]] = mass_val;
-                }
-            }
-
-            // Compute element load vector: f_i = ∫∫ f(x,y) φ_i dxdy
-            for i in 0..n * n {
-                let mut load_val = 0.0;
-
-                for ni in 0..n {
-                    for nj in 0..n {
-                        // Map reference coordinates to physical coordinates
-                        let x = vertices[0].0 + (xi[ni] + 1.0) * dx / 2.0;
-                        let y = vertices[0].1 + (xi[nj] + 1.0) * dy / 2.0;
-
-                        // Evaluate source term at quadrature point
-                        let source = (self.source_term)(x, y);
-
-                        // Local basis function value at quadrature point
-                        let i_local = (i % n, i / n);
-                        let basis_val = if i_local.0 == ni && i_local.1 == nj {
-                            1.0
-                        } else {
-                            0.0
-                        };
-
-                        // Integrate with quadrature weights
-                        load_val += source * basis_val * w[ni] * w[nj] * j_det;
-                    }
-                }
-
-                element_load[e_idx][i] = load_val;
-            }
-        }
-
-        // --- Global assembly ---
-
-        // Create global system: Au = b
-        let n_dof = mesh.num_nodes;
-        let mut global_matrix = Array2::<f64>::zeros((n_dof, n_dof));
-        let mut global_load = Array1::<f64>::zeros(n_dof);
-
-        // Assemble global matrix and load vector from element contributions
-        for (e_idx, element) in mesh.elements.iter().enumerate() {
-            for (i, &i_global) in element.node_indices.iter().enumerate() {
-                // Add element load to global load
-                global_load[i_global] += element_load[e_idx][i];
-
-                for (j, &j_global) in element.node_indices.iter().enumerate() {
-                    // Add element stiffness to global matrix
-                    global_matrix[[i_global, j_global]] += element_stiffness[e_idx][[i, j]];
+                let outward = match bc.location {
+                    BoundaryLocation::Lower => -1.0,
+                    BoundaryLocation::Upper => 1.0,
+                };
+                // The derivative along the axis is `value - factor u`.
+                let (value, factor) = match (bc.bc_type, bc.coefficients) {
+                    (BoundaryConditionType::Neumann, _) => (bc.value, 0.0),
+                    (BoundaryConditionType::Robin, Some([a, b, c])) => (c / b, a / b),
+                    _ => continue,
+                };
+                for (k, local) in edge_nodes(side, order).into_iter().enumerate() {
+                    let row = element.node_indices[local];
+                    let weight = outward * w[k] * half[1 - bc.dimension];
+                    load[row] += weight * value;
+                    matrix[row][width] += weight * factor;
                 }
             }
         }
 
-        // Apply boundary conditions
-        for &(node_idx, bc_type) in &mesh.boundary_nodes {
-            match bc_type {
-                BoundaryConditionType::Dirichlet => {
-                    // For Dirichlet, set matrix row to identity and load to value
-                    let (x, y) = mesh.nodes[node_idx];
-
-                    // Find the appropriate boundary condition value
-                    let mut bc_value = 0.0; // Default value
-
-                    for bc in &self.boundary_conditions {
-                        if bc.bc_type != BoundaryConditionType::Dirichlet {
-                            continue;
-                        }
-
-                        let is_on_boundary = match (bc.dimension, bc.location) {
-                            (0, BoundaryLocation::Lower) => x < 1e-10,
-                            (0, BoundaryLocation::Upper) => {
-                                (x - (x_range.end - x_range.start)).abs() < 1e-10
-                            }
-                            (1, BoundaryLocation::Lower) => y < 1e-10,
-                            (1, BoundaryLocation::Upper) => {
-                                (y - (y_range.end - y_range.start)).abs() < 1e-10
-                            }
-                            _ => false,
-                        };
-
-                        if is_on_boundary {
-                            bc_value = bc.value;
-                            break;
+        let mut given = vec![None; size];
+        for (node, kind) in &mesh.boundary_nodes {
+            if *kind == BoundaryConditionType::Dirichlet {
+                given[*node] = Some(0.0);
+            }
+        }
+        for bc in conditions.iter().rev() {
+            if bc.bc_type == BoundaryConditionType::Dirichlet {
+                let side = side(bc);
+                for element in &mesh.elements {
+                    if element
+                        .boundary_edges
+                        .iter()
+                        .any(|edge| (edge.0, edge.1) == side)
+                    {
+                        for local in edge_nodes(side, order) {
+                            given[element.node_indices[local]] = Some(bc.value);
                         }
                     }
-
-                    // Clear row and set diagonal to 1
-                    for j in 0..n_dof {
-                        global_matrix[[node_idx, j]] = 0.0;
-                    }
-                    global_matrix[[node_idx, node_idx]] = 1.0;
-
-                    // Set load vector value
-                    global_load[node_idx] = bc_value;
-                }
-                BoundaryConditionType::Neumann => {
-                    // Neumann boundary conditions are natural in the weak form
-                    // They're already accounted for in the global assembly
-                    // unless there's a non-zero flux, in which case we need to
-                    // add boundary integrals
-
-                    // Find the appropriate boundary condition value
-                    let (x, y) = mesh.nodes[node_idx];
-
-                    for bc in &self.boundary_conditions {
-                        if bc.bc_type != BoundaryConditionType::Neumann {
-                            continue;
-                        }
-
-                        let is_on_boundary = match (bc.dimension, bc.location) {
-                            (0, BoundaryLocation::Lower) => x < 1e-10,
-                            (0, BoundaryLocation::Upper) => {
-                                (x - (x_range.end - x_range.start)).abs() < 1e-10
-                            }
-                            (1, BoundaryLocation::Lower) => y < 1e-10,
-                            (1, BoundaryLocation::Upper) => {
-                                (y - (y_range.end - y_range.start)).abs() < 1e-10
-                            }
-                            _ => false,
-                        };
-
-                        if is_on_boundary {
-                            let bc_value = bc.value;
-
-                            // For non-zero Neumann BC, we need to add the boundary integral
-                            if bc_value != 0.0 {
-                                // This implementation is simplified - in a complete solver
-                                // we would compute boundary integrals properly
-                                global_load[node_idx] += bc_value;
-                            }
-
-                            break;
-                        }
-                    }
-                }
-                BoundaryConditionType::Robin => {
-                    // Robin boundary conditions combine Dirichlet and Neumann
-                    // For simplicity, we approximate them here by considering
-                    // only the constant term of the form a*u + b*du/dn = c
-
-                    // Find the appropriate boundary condition coefficients
-                    let (x, y) = mesh.nodes[node_idx];
-
-                    for bc in &self.boundary_conditions {
-                        if bc.bc_type != BoundaryConditionType::Robin {
-                            continue;
-                        }
-
-                        let is_on_boundary = match (bc.dimension, bc.location) {
-                            (0, BoundaryLocation::Lower) => x < 1e-10,
-                            (0, BoundaryLocation::Upper) => {
-                                (x - (x_range.end - x_range.start)).abs() < 1e-10
-                            }
-                            (1, BoundaryLocation::Lower) => y < 1e-10,
-                            (1, BoundaryLocation::Upper) => {
-                                (y - (y_range.end - y_range.start)).abs() < 1e-10
-                            }
-                            _ => false,
-                        };
-
-                        if is_on_boundary {
-                            if let Some([a_b, c, _]) = bc.coefficients {
-                                // For Robin BCs: a*u + b*du/dn = c
-                                // We need to modify the matrix and load vector
-                                global_matrix[[node_idx, node_idx]] += a_b;
-                                global_load[node_idx] += c;
-                            }
-
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    return Err(PDEError::BoundaryConditions(
-                        "Unsupported boundary condition type".to_string(),
-                    ));
                 }
             }
         }
 
-        // Solve the linear system
-        let solution =
-            SpectralElementPoisson2D::solve_linear_system(&global_matrix, &global_load.view())?;
-
-        // Compute residual
-        let global_residual = {
-            let mut residual = global_matrix.dot(&solution) - &global_load;
-
-            // Exclude boundary points from residual calculation
-            for &(node_idx, bc_type) in &mesh.boundary_nodes {
-                if bc_type == BoundaryConditionType::Dirichlet {
-                    residual[node_idx] = 0.0;
+        // The given values move to the right-hand side.
+        for row in 0..size {
+            let columns = row.saturating_sub(width)..(row + width + 1).min(size);
+            for column in columns {
+                let place = width + column - row;
+                match (given[row], given[column]) {
+                    (Some(value), _) => {
+                        matrix[row][place] = if row == column { 1.0 } else { 0.0 };
+                        load[row] = value;
+                    }
+                    (None, Some(value)) => {
+                        load[row] -= matrix[row][place] * value;
+                        matrix[row][place] = 0.0;
+                    }
+                    (None, None) => {}
                 }
             }
+        }
 
-            residual
-        };
-
-        let residual_norm = (global_residual.iter().map(|&r| r * r).sum::<f64>()
-            / (n_dof - mesh.boundary_nodes.len()) as f64)
-            .sqrt();
-
-        let computation_time = start_time.elapsed().as_secs_f64();
+        let u = solve_band(matrix.clone(), load.clone(), width)?;
+        let squares = (0..size).map(|row| {
+            let columns = row.saturating_sub(width)..(row + width + 1).min(size);
+            let left: f64 = columns.map(|c| matrix[row][width + c - row] * u[c]).sum();
+            (left - load[row]).powi(2)
+        });
+        let residual_norm = (squares.sum::<f64>() / size as f64).sqrt();
+        let scale = load.iter().chain(&u).fold(0.0f64, |m, v| m.max(v.abs()));
+        if !(residual_norm <= 1e-6 * scale) {
+            return Err(PDEError::ComputationError(format!(
+                "The linear system was not solved: residual {residual_norm}"
+            )));
+        }
 
         Ok(SpectralElementResult {
-            u: solution,
-            nodes: mesh.nodes.clone(),
-            elements: mesh.elements.clone(),
+            u,
+            nodes: mesh.nodes,
+            elements: mesh.elements,
             residual_norm,
             num_iterations: 1, // Direct solve
-            computation_time,
+            computation_time: start_time.elapsed().as_secs_f64(),
             convergence_history: None,
         })
     }
+}
 
-    /// Solve the linear system Ax = b
-    fn solve_linear_system(a: &Array2<f64>, b: &ArrayView1<f64>) -> PDEResult<Array1<f64>> {
-        let n = b.len();
-
-        // Simple Gaussian elimination with partial pivoting
-        // For a real implementation, use a specialized linear algebra library
-
-        // Create copies of A and b
-        let mut a_copy = a.clone();
-        let mut b_copy = b.to_owned();
-
-        // Forward elimination
-        for i in 0..n {
-            // Find pivot
-            let mut max_val = a_copy[[i, i]].abs();
-            let mut max_row = i;
-
-            for k in i + 1..n {
-                if a_copy[[k, i]].abs() > max_val {
-                    max_val = a_copy[[k, i]].abs();
-                    max_row = k;
+/// Elimination for a symmetric band matrix, which keeps the band without pivoting
+fn solve_band(mut a: Vec<Vec<f64>>, mut b: Array1<f64>, width: usize) -> PDEResult<Array1<f64>> {
+    let n = b.len();
+    let before: Vec<f64> = a.iter().map(|row| row[width].abs()).collect();
+    for i in 0..n {
+        let (upper, lower) = a.split_at_mut(i + 1);
+        let pivot_row = &upper[i];
+        let pivot = pivot_row[width];
+        // Also true for NaN
+        if !(pivot.abs() > 1e-11 * before[i]) {
+            return Err(PDEError::ComputationError(
+                "The equations have no unique solution".to_string(),
+            ));
+        }
+        for (k, row) in lower.iter_mut().take(width).enumerate() {
+            let shift = width - 1 - k;
+            let factor = row[shift] / pivot;
+            if factor != 0.0 {
+                for (value, above) in row[shift..].iter_mut().zip(&pivot_row[width..]) {
+                    *value -= factor * above;
                 }
-            }
-
-            // Check if matrix is singular
-            if max_val < 1e-10 {
-                return Err(PDEError::Other(
-                    "Matrix is singular or nearly singular".to_string(),
-                ));
-            }
-
-            // Swap rows if necessary
-            if max_row != i {
-                for j in i..n {
-                    let temp = a_copy[[i, j]];
-                    a_copy[[i, j]] = a_copy[[max_row, j]];
-                    a_copy[[max_row, j]] = temp;
-                }
-
-                let temp = b_copy[i];
-                b_copy[i] = b_copy[max_row];
-                b_copy[max_row] = temp;
-            }
-
-            // Eliminate below
-            for k in i + 1..n {
-                let factor = a_copy[[k, i]] / a_copy[[i, i]];
-
-                for j in i..n {
-                    a_copy[[k, j]] -= factor * a_copy[[i, j]];
-                }
-
-                b_copy[k] -= factor * b_copy[i];
+                b[i + 1 + k] -= factor * b[i];
             }
         }
-
-        // Back substitution
-        let mut x = Array1::zeros(n);
-        for i in (0..n).rev() {
-            let mut sum = 0.0;
-            for j in i + 1..n {
-                sum += a_copy[[i, j]] * x[j];
-            }
-
-            x[i] = (b_copy[i] - sum) / a_copy[[i, i]];
-        }
-
-        Ok(x)
     }
+    for i in (0..n).rev() {
+        let end = (i + width + 1).min(n);
+        let known: f64 = (i + 1..end).map(|j| a[i][width + j - i] * b[j]).sum();
+        b[i] = (b[i] - known) / a[i][width];
+    }
+    Ok(b)
 }
 
 impl From<SpectralElementResult> for PDESolution<f64> {

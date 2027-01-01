@@ -19,7 +19,6 @@ use std::time::Instant;
 // FFT functions would be implemented here or imported from another crate
 // For now, let's create stubs for these functions
 // use crate::fft::{fft, ifft, irfft, rfft};
-use crate::gaussian::GaussLegendreQuadrature;
 use crate::pde::{
     BoundaryCondition, BoundaryConditionType, BoundaryLocation, Domain, PDEError, PDEResult,
     PDESolution, PDESolverInfo,
@@ -167,25 +166,15 @@ pub fn chebyshev_points(n: usize) -> Array1<f64> {
 #[allow(dead_code)]
 pub fn chebyshev_transform(u: &ArrayView1<f64>) -> Array1<f64> {
     let n = u.len();
-    let mut coeffs = Array1::zeros(n);
-
-    // Simple direct transform
-    for k in 0..n {
-        let mut sum = 0.0;
-        for j in 0..n {
-            let _x_j = (j as f64 * PI / (n - 1) as f64).cos();
-            sum += u[j] * (k as f64 * j as f64 * PI / (n - 1) as f64).cos();
-        }
-
-        let norm = if k == 0 || k == n - 1 {
-            n - 1
-        } else {
-            2 * (n - 1)
-        };
-        coeffs[k] = 2.0 * sum / norm as f64;
+    if n < 2 {
+        return u.to_owned();
     }
-
-    coeffs
+    let last = (n - 1) as f64;
+    let half_at_ends = |k: usize| if k == 0 || k == n - 1 { 0.5 } else { 1.0 };
+    Array1::from_shape_fn(n, |k| {
+        let terms = (0..n).map(|j| half_at_ends(j) * u[j] * ((k * j) as f64 * PI / last).cos());
+        2.0 / last * half_at_ends(k) * terms.sum::<f64>()
+    })
 }
 
 /// Transform from Chebyshev coefficient space to physical space
@@ -216,101 +205,26 @@ pub fn chebyshev_inverse_transform(coeffs: &ArrayView1<f64>) -> Array1<f64> {
 #[allow(dead_code)]
 pub fn legendre_points(n: usize) -> (Array1<f64>, Array1<f64>) {
     if n <= 1 {
-        return (Array1::zeros(1), Array1::ones(1));
+        return (Array1::zeros(1), Array1::from_elem(1, 2.0));
     }
-
-    // For small n, we can use precomputed Gauss-Legendre quadrature
-    // and add the endpoints
-    if n <= 12 {
-        // Get the inner Gauss-Legendre points (n-2 points)
-        let quadrature = GaussLegendreQuadrature::<f64>::new(n - 2).expect("Operation failed");
-
-        // Create arrays for Gauss-Lobatto points (including endpoints)
-        let mut points = Array1::zeros(n);
-        let mut weights = Array1::zeros(n);
-
-        // Add endpoints
-        points[0] = -1.0;
-        points[n - 1] = 1.0;
-
-        // Add interior points (reversed because GaussLegendreQuadrature gives ascending points)
-        for i in 0..n - 2 {
-            points[i + 1] = quadrature.nodes[n - 3 - i]; // Reverse order
-        }
-
-        // Compute weights: the formula for Legendre-Gauss-Lobatto weights is
-        // wⱼ = 2/[n(n-1)[Pₙ₋₁(xⱼ)]²] for all j
-        let factor = 2.0 / (n as f64 * (n - 1) as f64);
-
-        // Endpoints have the same weight
-        weights[0] = factor;
-        weights[n - 1] = factor;
-
-        // Interior weights
-        for i in 1..n - 1 {
-            let x = points[i];
-            let p = legendre_polynomial(n - 1, x);
-            weights[i] = factor / (p * p);
-        }
-
-        return (points, weights);
-    }
-
-    // For larger n, we need to compute the points by finding the zeros of the derivative
-    // of the Legendre polynomial, and then compute the weights separately
-
-    // Initial guess: Chebyshev points (good approximation for Legendre)
-    let mut points = Array1::zeros(n);
-    for i in 0..n {
-        points[i] = -(i as f64 * PI / (n - 1) as f64).cos();
-    }
-
-    // Refine using Newton-Raphson iteration
-    for i in 1..n - 1 {
-        // Skip endpoints that are always ±1
-        let mut x = points[i];
-        let mut delta;
-
-        // Newton-Raphson to find zeros of (1-x²)P'ₙ₋₁(x)
-        // We compute P'ₙ₋₁(x) and P''ₙ₋₁(x) using recurrence relations
-        for _ in 0..10 {
-            // Usually converges in a few iterations
-            let _p = legendre_polynomial(n - 1, x);
-            let dp = legendre_polynomial_derivative(n - 1, x);
-            // d/dx[(1-x²)P'ₙ₋₁(x)] = -2x·P'ₙ₋₁(x) + (1-x²)P''ₙ₋₁(x)
-            // We approximate P''ₙ₋₁(x) using a central difference on P'ₙ₋₁
-            let h = 1e-6;
-            let dp_plus = legendre_polynomial_derivative(n - 1, x + h);
-            let dp_minus = legendre_polynomial_derivative(n - 1, x - h);
-            let ddp = (dp_plus - dp_minus) / (2.0 * h);
-
-            // Function value: (1-x²)P'ₙ₋₁(x)
-            let f = (1.0 - x * x) * dp;
-            // Derivative: -2x·P'ₙ₋₁(x) + (1-x²)P''ₙ₋₁(x)
-            let df = -2.0 * x * dp + (1.0 - x * x) * ddp;
-
-            // Newton update
-            delta = f / df;
-            x -= delta;
-
-            if delta.abs() < 1e-12 {
+    let degree = (n - 1) as f64;
+    let eigenvalue = degree * (degree + 1.0);
+    let mut points = Array1::from_shape_fn(n, |i| -(i as f64 * PI / degree).cos());
+    // Newton's method for P'ₙ₋₁, whose derivative follows from Legendre's equation
+    for x in points.iter_mut().take(n - 1).skip(1) {
+        for _ in 0..50 {
+            let slope = legendre_polynomial_derivative(n - 1, *x);
+            let curvature =
+                (2.0 * *x * slope - eigenvalue * legendre_polynomial(n - 1, *x)) / (1.0 - *x * *x);
+            let step = slope / curvature;
+            *x -= step;
+            if step.abs() < 1e-15 {
                 break;
             }
         }
-
-        points[i] = x;
     }
-
-    // Compute weights using the formula wⱼ = 2/[n(n-1)[Pₙ₋₁(xⱼ)]²]
-    let mut weights = Array1::zeros(n);
-    let factor = 2.0 / (n as f64 * (n - 1) as f64);
-
-    for i in 0..n {
-        let x = points[i];
-        let p = legendre_polynomial(n - 1, x);
-        weights[i] = factor / (p * p);
-    }
-
+    (points[0], points[n - 1]) = (-1.0, 1.0);
+    let weights = points.mapv(|x| 2.0 / (eigenvalue * legendre_polynomial(n - 1, x).powi(2)));
     (points, weights)
 }
 
@@ -378,7 +292,7 @@ pub fn legendre_diff_matrix(n: usize) -> Array2<f64> {
     let mut d = Array2::zeros((n, n));
 
     // Compute Legendre-Gauss-Lobatto points and weights
-    let (x_, weights) = legendre_points(n);
+    let (x_, _) = legendre_points(n);
 
     // Compute the differentiation matrix entries
     for i in 0..n {
@@ -388,10 +302,6 @@ pub fn legendre_diff_matrix(n: usize) -> Array2<f64> {
                 let p_j = legendre_polynomial(n - 1, x_[j]);
 
                 d[[i, j]] = p_i / (p_j * (x_[i] - x_[j]));
-
-                if j == 0 || j == n - 1 {
-                    d[[i, j]] *= 2.0;
-                }
             }
         }
     }
@@ -433,8 +343,12 @@ pub fn legendre_transform(u: &ArrayView1<f64>) -> Array1<f64> {
             sum += u[j] * p_k * w[j];
         }
 
-        // Normalization: (k+1/2) for the orthogonality relation of Legendre polynomials
-        let norm = k as f64 + 0.5;
+        // One over the sum of w P²: the quadrature is exact, 1/(k + 1/2), but for the last one
+        let norm = if k + 1 == n && n > 1 {
+            k as f64 / 2.0
+        } else {
+            k as f64 + 0.5
+        };
         coeffs[k] = sum * norm;
     }
 
@@ -447,28 +361,14 @@ pub fn legendre_inverse_transform(
     coeffs: &ArrayView1<f64>,
     x_points: Option<&ArrayView1<f64>>,
 ) -> Array1<f64> {
-    let n = coeffs.len();
-    let mut u = Array1::zeros(n);
-
-    // Use provided points or generate Legendre-Gauss-Lobatto points
-    let x = if let Some(points) = x_points {
-        points.to_owned()
-    } else {
-        legendre_points(n).0
+    let x = match x_points {
+        Some(points) => points.to_owned(),
+        None => legendre_points(coeffs.len()).0,
     };
-
-    // Evaluate the Legendre series at each point
-    for j in 0..n {
-        let mut sum = 0.0;
-        for k in 0..n {
-            // Normalization factor
-            let norm = 1.0 / (k as f64 + 0.5);
-            sum += coeffs[k] * norm * legendre_polynomial(k, x[j]);
-        }
-        u[j] = sum;
-    }
-
-    u
+    x.mapv(|x| {
+        let terms = coeffs.iter().enumerate();
+        terms.map(|(k, c)| c * legendre_polynomial(k, x)).sum()
+    })
 }
 
 /// Fourier spectral solver for 1D periodic PDEs
@@ -592,15 +492,15 @@ impl FourierSpectralSolver1D {
 
         // Apply dealiasing if requested (2/3 rule)
         if self.options.use_dealiasing {
-            let cutoff = 2 * n / 3;
-            for i in cutoff..n_freq {
+            // The frequencies above n/2 are the negative ones.
+            for i in (0..n_freq).filter(|i| 3 * i.min(&(n - i)) > n) {
                 u_hat[i] = scirs2_core::numeric::Complex::new(0.0, 0.0);
             }
         }
 
         // Transform back to physical space
         let u = if self.options.use_real_transform {
-            irfft(&u_hat)
+            irfft_with_size(&u_hat, n)
         } else {
             ifft(&u_hat).mapv(|c| c.re)
         };
@@ -615,7 +515,7 @@ impl FourierSpectralSolver1D {
             for i in 0..n_freq {
                 u_xx_hat[i] = -k[i] * k[i] * u_hat[i];
             }
-            irfft(&u_xx_hat)
+            irfft_with_size(&u_xx_hat, n)
         } else {
             // Compute second derivative in frequency domain
             let mut u_xx_hat = Array1::zeros(u_hat.len());
@@ -724,251 +624,15 @@ impl ChebyshevSpectralSolver1D {
     ///
     /// Solves the equation: d²u/dx² = f(x) with Dirichlet, Neumann, or Robin boundary conditions
     pub fn solve(&self) -> PDEResult<SpectralResult> {
-        let start_time = Instant::now();
-
-        // Extract domain information
-        let range = &self.domain.ranges[0];
-        let a = range.start;
-        let b = range.end;
-
-        // Number of Chebyshev points
-        let n = self.options.num_modes;
-
-        // Generate Chebyshev grid in [-1, 1]
-        let mut cheb_grid = Array1::zeros(n);
-        for j in 0..n {
-            cheb_grid[j] = (j as f64 * PI / (n - 1) as f64).cos();
-        }
-
-        // Map Chebyshev grid to the domain [a, b]
-        let mut grid = Array1::zeros(n);
-        for j in 0..n {
-            grid[j] = a + (b - a) * (cheb_grid[j] + 1.0) / 2.0;
-        }
-
-        // Compute source term on the grid
-        let mut f_values = Array1::zeros(n);
-        for j in 0..n {
-            f_values[j] = (self.source_term)(grid[j]);
-        }
-
-        // Create second-derivative Chebyshev differentiation matrix
-        let mut d2 = chebyshev_diff2_matrix(n);
-
-        // Scale the differentiation matrix to account for the domain mapping
-        let scale = 4.0 / ((b - a) * (b - a));
-        d2.mapv_inplace(|x| x * scale);
-
-        // Set up the linear system Au = f
-        let mut a_matrix = d2;
-        let mut rhs = f_values;
-
-        // Apply boundary conditions
-        for bc in &self.boundary_conditions {
-            match bc.location {
-                BoundaryLocation::Lower => {
-                    // Lower boundary (x = a, or Chebyshev point = 1)
-                    let j = 0; // First grid point (Chebyshev coordinate 1)
-
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(a) = bc.value
-                            for k in 0..n {
-                                a_matrix[[j, k]] = 0.0;
-                            }
-                            a_matrix[[j, j]] = 1.0;
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(a) = bc.value
-                            // Use first-derivative Chebyshev differentiation matrix
-                            let d1 = chebyshev_diff_matrix(n);
-
-                            // Scale the derivative matrix for domain mapping
-                            let deriv_scale = 2.0 / (b - a);
-
-                            for k in 0..n {
-                                a_matrix[[j, k]] = d1[[j, k]] * deriv_scale;
-                            }
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u(a) + b*du/dx(a) = c
-                            if let Some([a_coef, b_coef, c_coef]) = bc.coefficients {
-                                // Use first-derivative Chebyshev differentiation matrix for the derivative term
-                                let d1 = chebyshev_diff_matrix(n);
-
-                                // Scale the derivative matrix for domain mapping
-                                let deriv_scale = 2.0 / (b - a);
-
-                                for k in 0..n {
-                                    a_matrix[[j, k]] = a_coef + b_coef * d1[[j, k]] * deriv_scale;
-                                }
-                                rhs[j] = c_coef;
-                            }
-                        }
-                        _ => {
-                            return Err(PDEError::BoundaryConditions(
-                                "Unsupported boundary condition type for Chebyshev spectral method"
-                                    .to_string(),
-                            ))
-                        }
-                    }
-                }
-                BoundaryLocation::Upper => {
-                    // Upper boundary (x = b, or Chebyshev point = -1)
-                    let j = n - 1; // Last grid point (Chebyshev coordinate -1)
-
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(b) = bc.value
-                            for k in 0..n {
-                                a_matrix[[j, k]] = 0.0;
-                            }
-                            a_matrix[[j, j]] = 1.0;
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(b) = bc.value
-                            // Use first-derivative Chebyshev differentiation matrix
-                            let d1 = chebyshev_diff_matrix(n);
-
-                            // Scale the derivative matrix for domain mapping
-                            let deriv_scale = 2.0 / (b - a);
-
-                            for k in 0..n {
-                                a_matrix[[j, k]] = d1[[j, k]] * deriv_scale;
-                            }
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u(b) + b*du/dx(b) = c
-                            if let Some([a_coef, b_coef, c_coef]) = bc.coefficients {
-                                // Use first-derivative Chebyshev differentiation matrix for the derivative term
-                                let d1 = chebyshev_diff_matrix(n);
-
-                                // Scale the derivative matrix for domain mapping
-                                let deriv_scale = 2.0 / (b - a);
-
-                                for k in 0..n {
-                                    a_matrix[[j, k]] = a_coef + b_coef * d1[[j, k]] * deriv_scale;
-                                }
-                                rhs[j] = c_coef;
-                            }
-                        }
-                        _ => {
-                            return Err(PDEError::BoundaryConditions(
-                                "Unsupported boundary condition type for Chebyshev spectral method"
-                                    .to_string(),
-                            ))
-                        }
-                    }
-                }
-            }
-        }
-
-        // Solve the linear system
-        let u = ChebyshevSpectralSolver1D::solve_linear_system(&a_matrix, &rhs.view())?;
-
-        // Compute Chebyshev coefficients (optional)
-        let coefficients = chebyshev_transform(&u.view());
-
-        // Compute residual
-        let mut residual = Array1::zeros(n);
-        let a_times_u = a_matrix.dot(&u);
-
-        for i in 0..n {
-            residual[i] = a_times_u[i] - rhs[i];
-        }
-
-        // Exclude boundary points from residual calculation
-        let mut residual_norm = 0.0;
-        for i in 1..n - 1 {
-            residual_norm += residual[i] * residual[i];
-        }
-        residual_norm = (residual_norm / (n - 2) as f64).sqrt();
-
-        let computation_time = start_time.elapsed().as_secs_f64();
-
-        Ok(SpectralResult {
-            u,
-            coefficients,
-            grid,
-            residual_norm,
-            num_iterations: 1, // Direct method, one iteration
-            computation_time,
-            convergence_history: None,
-        })
-    }
-
-    /// Solve the linear system Ax = b
-    fn solve_linear_system(a: &Array2<f64>, b: &ArrayView1<f64>) -> PDEResult<Array1<f64>> {
-        let n = b.len();
-
-        // Simple Gaussian elimination with partial pivoting
-        // For a real implementation, use a specialized linear algebra library
-
-        // Create copies of A and b
-        let mut a_copy = a.clone();
-        let mut b_copy = b.to_owned();
-
-        // Forward elimination
-        for i in 0..n {
-            // Find pivot
-            let mut max_val = a_copy[[i, i]].abs();
-            let mut max_row = i;
-
-            for k in i + 1..n {
-                if a_copy[[k, i]].abs() > max_val {
-                    max_val = a_copy[[k, i]].abs();
-                    max_row = k;
-                }
-            }
-
-            // Check if matrix is singular
-            if max_val < 1e-10 {
-                return Err(PDEError::Other(
-                    "Matrix is singular or nearly singular".to_string(),
-                ));
-            }
-
-            // Swap rows if necessary
-            if max_row != i {
-                for j in i..n {
-                    let temp = a_copy[[i, j]];
-                    a_copy[[i, j]] = a_copy[[max_row, j]];
-                    a_copy[[max_row, j]] = temp;
-                }
-
-                let temp = b_copy[i];
-                b_copy[i] = b_copy[max_row];
-                b_copy[max_row] = temp;
-            }
-
-            // Eliminate below
-            for k in i + 1..n {
-                let factor = a_copy[[k, i]] / a_copy[[i, i]];
-
-                for j in i..n {
-                    a_copy[[k, j]] -= factor * a_copy[[i, j]];
-                }
-
-                b_copy[k] -= factor * b_copy[i];
-            }
-        }
-
-        // Back substitution
-        let mut x = Array1::zeros(n);
-        for i in (0..n).rev() {
-            let mut sum = 0.0;
-            for j in i + 1..n {
-                sum += a_copy[[i, j]] * x[j];
-            }
-
-            x[i] = (b_copy[i] - sum) / a_copy[[i, i]];
-        }
-
-        Ok(x)
+        let derivative = chebyshev_diff_matrix(self.options.num_modes);
+        solve_collocation(
+            &self.domain,
+            &self.source_term,
+            &self.boundary_conditions,
+            chebyshev_points(self.options.num_modes),
+            derivative,
+            chebyshev_transform,
+        )
     }
 }
 
@@ -1050,249 +714,126 @@ impl LegendreSpectralSolver1D {
     ///
     /// Solves the equation: d²u/dx² = f(x) with Dirichlet, Neumann, or Robin boundary conditions
     pub fn solve(&self) -> PDEResult<SpectralResult> {
-        let start_time = Instant::now();
+        let derivative = legendre_diff_matrix(self.options.num_modes);
+        solve_collocation(
+            &self.domain,
+            &self.source_term,
+            &self.boundary_conditions,
+            legendre_points(self.options.num_modes).0,
+            derivative,
+            legendre_transform,
+        )
+    }
+}
 
-        // Extract domain information
-        let range = &self.domain.ranges[0];
-        let a = range.start;
-        let b = range.end;
+/// `u'' = f` at the points of a polynomial grid on [-1, 1], which may run in either direction, with
+/// `derivative` as its differentiation matrix
+fn solve_collocation(
+    domain: &Domain,
+    source: &dyn Fn(f64) -> f64,
+    conditions: &[BoundaryCondition<f64>],
+    points: Array1<f64>,
+    derivative: Array2<f64>,
+    transform: fn(&ArrayView1<f64>) -> Array1<f64>,
+) -> PDEResult<SpectralResult> {
+    let start_time = Instant::now();
+    let n = points.len();
+    if n < 3 {
+        return Err(PDEError::InvalidParameter(
+            "At least 3 modes are necessary".to_string(),
+        ));
+    }
+    let range = &domain.ranges[0];
+    let half = (range.end - range.start) / 2.0;
+    let grid = points.mapv(|x| range.start + half * (x + 1.0));
+    let derivative = derivative / half;
+    let mut matrix = derivative.dot(&derivative);
+    let mut right = grid.mapv(source);
 
-        // Number of Legendre points
-        let n = self.options.num_modes;
-
-        // Generate Legendre-Gauss-Lobatto grid in [-1, 1] and weights
-        let (lgb_grid_, weights) = legendre_points(n);
-
-        // Map Legendre grid to the domain [a, b]
-        let mut grid = Array1::zeros(n);
-        for j in 0..n {
-            grid[j] = a + (b - a) * (lgb_grid_[j] + 1.0) / 2.0;
-        }
-
-        // Compute source term on the grid
-        let mut f_values = Array1::zeros(n);
-        for j in 0..n {
-            f_values[j] = (self.source_term)(grid[j]);
-        }
-
-        // Create second-derivative Legendre differentiation matrix
-        let mut d2 = legendre_diff2_matrix(n);
-
-        // Scale the differentiation matrix to account for the domain mapping
-        let scale = 4.0 / ((b - a) * (b - a));
-        d2.mapv_inplace(|x| x * scale);
-
-        // Set up the linear system Au = f
-        let mut a_matrix = d2;
-        let mut rhs = f_values;
-
-        // Apply boundary conditions
-        for bc in &self.boundary_conditions {
-            match bc.location {
-                BoundaryLocation::Lower => {
-                    // Lower boundary (x = a, first grid point)
-                    let j = 0;
-
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(a) = bc.value
-                            for k in 0..n {
-                                a_matrix[[j, k]] = 0.0;
-                            }
-                            a_matrix[[j, j]] = 1.0;
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(a) = bc.value
-                            // Use first-derivative Legendre differentiation matrix
-                            let d1 = legendre_diff_matrix(n);
-
-                            // Scale the derivative matrix for domain mapping
-                            let deriv_scale = 2.0 / (b - a);
-
-                            for k in 0..n {
-                                a_matrix[[j, k]] = d1[[j, k]] * deriv_scale;
-                            }
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u(a) + b*du/dx(a) = c
-                            if let Some([a_coef, b_coef, c_coef]) = bc.coefficients {
-                                // Use first-derivative Legendre differentiation matrix for the derivative term
-                                let d1 = legendre_diff_matrix(n);
-
-                                // Scale the derivative matrix for domain mapping
-                                let deriv_scale = 2.0 / (b - a);
-
-                                for k in 0..n {
-                                    a_matrix[[j, k]] = a_coef + b_coef * d1[[j, k]] * deriv_scale;
-                                }
-                                rhs[j] = c_coef;
-                            }
-                        }
-                        _ => {
-                            return Err(PDEError::BoundaryConditions(
-                                "Unsupported boundary condition type for Legendre spectral method"
-                                    .to_string(),
-                            ))
-                        }
-                    }
-                }
-                BoundaryLocation::Upper => {
-                    // Upper boundary (x = b, last grid point)
-                    let j = n - 1;
-
-                    match bc.bc_type {
-                        BoundaryConditionType::Dirichlet => {
-                            // u(b) = bc.value
-                            for k in 0..n {
-                                a_matrix[[j, k]] = 0.0;
-                            }
-                            a_matrix[[j, j]] = 1.0;
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Neumann => {
-                            // du/dx(b) = bc.value
-                            // Use first-derivative Legendre differentiation matrix
-                            let d1 = legendre_diff_matrix(n);
-
-                            // Scale the derivative matrix for domain mapping
-                            let deriv_scale = 2.0 / (b - a);
-
-                            for k in 0..n {
-                                a_matrix[[j, k]] = d1[[j, k]] * deriv_scale;
-                            }
-                            rhs[j] = bc.value;
-                        }
-                        BoundaryConditionType::Robin => {
-                            // a*u(b) + b*du/dx(b) = c
-                            if let Some([a_coef, b_coef, c_coef]) = bc.coefficients {
-                                // Use first-derivative Legendre differentiation matrix for the derivative term
-                                let d1 = legendre_diff_matrix(n);
-
-                                // Scale the derivative matrix for domain mapping
-                                let deriv_scale = 2.0 / (b - a);
-
-                                for k in 0..n {
-                                    a_matrix[[j, k]] = a_coef + b_coef * d1[[j, k]] * deriv_scale;
-                                }
-                                rhs[j] = c_coef;
-                            }
-                        }
-                        _ => {
-                            return Err(PDEError::BoundaryConditions(
-                                "Unsupported boundary condition type for Legendre spectral method"
-                                    .to_string(),
-                            ))
-                        }
-                    }
-                }
+    for condition in conditions {
+        let is_lower = condition.location == BoundaryLocation::Lower;
+        let row = if (points[0] < 0.0) == is_lower {
+            0
+        } else {
+            n - 1
+        };
+        let [of_value, of_slope, value] = match condition.bc_type {
+            BoundaryConditionType::Dirichlet => [1.0, 0.0, condition.value],
+            BoundaryConditionType::Neumann => [0.0, 1.0, condition.value],
+            BoundaryConditionType::Robin => condition.coefficients.ok_or_else(|| {
+                PDEError::BoundaryConditions("Robin conditions need coefficients".to_string())
+            })?,
+            BoundaryConditionType::Periodic => {
+                return Err(PDEError::BoundaryConditions(
+                    "Polynomial spectral methods have no periodic conditions".to_string(),
+                ))
             }
+        };
+        for k in 0..n {
+            matrix[[row, k]] = of_slope * derivative[[row, k]];
         }
-
-        // Solve the linear system
-        let u = LegendreSpectralSolver1D::solve_linear_system(&a_matrix, &rhs.view())?;
-
-        // Compute Legendre coefficients
-        let coefficients = legendre_transform(&u.view());
-
-        // Compute residual
-        let mut residual = Array1::zeros(n);
-        let a_times_u = a_matrix.dot(&u);
-
-        for i in 0..n {
-            residual[i] = a_times_u[i] - rhs[i];
-        }
-
-        // Exclude boundary points from residual calculation
-        let mut residual_norm = 0.0;
-        for i in 1..n - 1 {
-            residual_norm += residual[i] * residual[i];
-        }
-        residual_norm = (residual_norm / (n - 2) as f64).sqrt();
-
-        let computation_time = start_time.elapsed().as_secs_f64();
-
-        Ok(SpectralResult {
-            u,
-            coefficients,
-            grid,
-            residual_norm,
-            num_iterations: 1, // Direct method, one iteration
-            computation_time,
-            convergence_history: None,
-        })
+        matrix[[row, row]] += of_value;
+        right[row] = value;
     }
 
-    /// Solve the linear system Ax = b
-    fn solve_linear_system(a: &Array2<f64>, b: &ArrayView1<f64>) -> PDEResult<Array1<f64>> {
-        let n = b.len();
+    let u = solve_dense(matrix.clone(), right.clone())?;
+    let residual = matrix.dot(&u) - &right;
+    let inner = residual.iter().skip(1).take(n - 2);
+    let residual_norm = (inner.map(|r| r * r).sum::<f64>() / (n - 2) as f64).sqrt();
+    Ok(SpectralResult {
+        coefficients: transform(&u.view()),
+        u,
+        grid,
+        residual_norm,
+        num_iterations: 1,
+        computation_time: start_time.elapsed().as_secs_f64(),
+        convergence_history: None,
+    })
+}
 
-        // Simple Gaussian elimination with partial pivoting
-        // For a real implementation, use a specialized linear algebra library
-
-        // Create copies of A and b
-        let mut a_copy = a.clone();
-        let mut b_copy = b.to_owned();
-
-        // Forward elimination
-        for i in 0..n {
-            // Find pivot
-            let mut max_val = a_copy[[i, i]].abs();
-            let mut max_row = i;
-
-            for k in i + 1..n {
-                if a_copy[[k, i]].abs() > max_val {
-                    max_val = a_copy[[k, i]].abs();
-                    max_row = k;
-                }
-            }
-
-            // Check if matrix is singular
-            if max_val < 1e-10 {
-                return Err(PDEError::Other(
-                    "Matrix is singular or nearly singular".to_string(),
-                ));
-            }
-
-            // Swap rows if necessary
-            if max_row != i {
-                for j in i..n {
-                    let temp = a_copy[[i, j]];
-                    a_copy[[i, j]] = a_copy[[max_row, j]];
-                    a_copy[[max_row, j]] = temp;
-                }
-
-                let temp = b_copy[i];
-                b_copy[i] = b_copy[max_row];
-                b_copy[max_row] = temp;
-            }
-
-            // Eliminate below
-            for k in i + 1..n {
-                let factor = a_copy[[k, i]] / a_copy[[i, i]];
-
-                for j in i..n {
-                    a_copy[[k, j]] -= factor * a_copy[[i, j]];
-                }
-
-                b_copy[k] -= factor * b_copy[i];
-            }
+/// Gaussian elimination with partial pivoting after scaling the rows
+fn solve_dense(mut a: Array2<f64>, mut b: Array1<f64>) -> PDEResult<Array1<f64>> {
+    let n = b.len();
+    for (mut row, b) in a.rows_mut().into_iter().zip(b.iter_mut()) {
+        let size = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if size > 0.0 {
+            row /= size;
+            *b /= size;
         }
-
-        // Back substitution
-        let mut x = Array1::zeros(n);
-        for i in (0..n).rev() {
-            let mut sum = 0.0;
-            for j in i + 1..n {
-                sum += a_copy[[i, j]] * x[j];
-            }
-
-            x[i] = (b_copy[i] - sum) / a_copy[[i, i]];
-        }
-
-        Ok(x)
     }
+    for i in 0..n {
+        let pivot = (i..n).fold(i, |m, k| {
+            if a[[k, i]].abs() > a[[m, i]].abs() {
+                k
+            } else {
+                m
+            }
+        });
+        // Also true for NaN
+        if !(a[[pivot, i]].abs() > 1e-14) {
+            return Err(PDEError::ComputationError(
+                "The equations have no unique solution".to_string(),
+            ));
+        }
+        if pivot != i {
+            for j in i..n {
+                a.swap([i, j], [pivot, j]);
+            }
+            b.swap(i, pivot);
+        }
+        for k in i + 1..n {
+            let factor = a[[k, i]] / a[[i, i]];
+            for j in i..n {
+                a[[k, j]] -= factor * a[[i, j]];
+            }
+            b[k] -= factor * b[i];
+        }
+    }
+    for i in (0..n).rev() {
+        let known: f64 = (i + 1..n).map(|j| a[[i, j]] * b[j]).sum();
+        b[i] = (b[i] - known) / a[[i, i]];
+    }
+    Ok(b)
 }
 
 impl From<SpectralResult> for PDESolution<f64> {
@@ -1500,7 +1041,7 @@ fn rfft(x: &Array1<f64>) -> Array1<scirs2_core::numeric::Complex<f64>> {
 ///
 /// # Arguments
 /// * `x` - The input array (RFFT coefficients)
-/// * `n` - The desired output length (must be even for proper reconstruction)
+/// * `n` - The output length
 ///
 /// # Returns
 /// * A real-valued array containing the IRFFT result
@@ -1516,7 +1057,7 @@ fn irfft_with_size(x: &Array1<scirs2_core::numeric::Complex<f64>>, n: usize) -> 
     }
 
     // Fill in the negative frequencies using Hermitian symmetry: X[n-k] = X[k]^*
-    for i in 1..n / 2 {
+    for i in 1..n.div_ceil(2) {
         full_spectrum[n - i] = x[i].conj();
     }
 
