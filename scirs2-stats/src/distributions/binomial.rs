@@ -439,7 +439,7 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     ///
     /// # Returns
     ///
-    /// * The median of the distribution (approximated as floor(mean) or ceil(mean))
+    /// * The median of the distribution (the smallest `k` with `P(X <= k) >= 1/2`)
     ///
     /// # Examples
     ///
@@ -451,15 +451,22 @@ impl<F: Float + NumCast + std::fmt::Display> Binomial<F> {
     /// assert_eq!(median, 5.0);
     /// ```
     pub fn median(&self) -> F {
-        let mean = self.mean();
-
-        // Approximate the median as the nearest integer to the mean
-        // This is not exact for all cases but works well for most
-        if mean - mean.floor() < const_f64::<F>(0.5) {
-            mean.floor()
+        let p = self.p.to_f64().unwrap_or(f64::NAN);
+        let n = self.n as f64;
+        // No median is further from the mean than the next integer (Kaas & Buhrman 1980)
+        let below = (n * p).floor().min(n);
+        // By symmetry P(X <= below) is at least 1/2, and exactly 1/2 for odd n
+        let median = if p == 0.5 || below >= n {
+            below
         } else {
-            mean.ceil()
-        }
+            let (lower, upper) = inc_beta(n - below, below + 1.0, 1.0 - p, p);
+            if lower >= upper {
+                below
+            } else {
+                below + 1.0
+            }
+        };
+        F::from(median).unwrap_or_else(F::nan)
     }
 
     fn ln_pmf(&self, k: f64) -> f64 {
@@ -731,6 +738,24 @@ mod tests {
         // Binomial(9, 0.4) - median is approximately equal to mean = 3.6 → 4
         let binom3 = Binomial::new(9, 0.4).expect("Test/example failed");
         assert_eq!(binom3.median(), 4.0);
+
+        // Exact rational sums
+        for (n, p, median) in [
+            (3, 0.2, 0.0),
+            (5, 0.9, 5.0),
+            (7, 0.35, 2.0),
+            (101, 0.5, 50.0),
+            (50, 0.13, 6.0),
+            (1000, 0.0007, 1.0),
+            (1000, 0.0006, 0.0),
+            (40, 0.985, 40.0),
+            (10, 0.17, 2.0),
+            (10, 0.0, 0.0),
+            (10, 1.0, 10.0),
+        ] {
+            let binom = Binomial::new(n, p).expect("valid parameters");
+            assert_eq!(binom.median(), median, "n={n} p={p}");
+        }
     }
 
     #[test]
