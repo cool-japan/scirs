@@ -599,97 +599,16 @@ where
             "Input array cannot be empty".to_string(),
         ));
     }
-    if !["two-sided", "less", "greater"].contains(&alternative) {
-        return Err(StatsError::InvalidArgument(format!(
-            "alternative must be 'two-sided', 'less', or 'greater', got '{}'",
-            alternative
-        )));
-    }
-
-    let n = x.len();
-    let nf = n as f64;
-
-    // Sort data
-    let mut sorted: Vec<f64> = x
-        .iter()
-        .map(|&v| <f64 as NumCast>::from(v).unwrap_or(0.0))
-        .collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-
-    let mut d_plus = 0.0_f64;
-    let mut d_minus = 0.0_f64;
-
-    for (i, &val) in sorted.iter().enumerate() {
-        let ecdf_above = (i as f64 + 1.0) / nf;
-        let ecdf_below = i as f64 / nf;
-        let tcdf = cdf(val);
-
-        let dp = ecdf_above - tcdf;
-        if dp > d_plus {
-            d_plus = dp;
-        }
-        let dm = tcdf - ecdf_below;
-        if dm > d_minus {
-            d_minus = dm;
-        }
-    }
-
-    let (d, p) = match alternative {
-        "less" => {
-            // D-: the empirical CDF falls below the theoretical one
-            (d_minus, ks_pvalue(d_minus, nf, "less"))
-        }
-        "greater" => {
-            // D+: the empirical CDF rises above the theoretical one
-            (d_plus, ks_pvalue(d_plus, nf, "greater"))
-        }
-        _ => {
-            let d = d_plus.max(d_minus);
-            (d, ks_pvalue(d, nf, "two-sided"))
-        }
-    };
+    let tail = Tail::parse(alternative)?;
+    let data = to_ordered(x, "x")?;
+    let (d, p) = ks::one_sample(data.into_iter().map(cdf).collect(), tail)?;
 
     Ok(NonparametricTestResult {
-        statistic: F::from(d).unwrap_or(F::zero()),
-        pvalue: F::from(p.max(0.0).min(1.0)).unwrap_or(F::one()),
+        statistic: from_f64(d),
+        pvalue: from_f64(p),
         test_name: "Kolmogorov-Smirnov one-sample test".to_string(),
         alternative: alternative.to_string(),
     })
-}
-
-/// KS p-value using the asymptotic Kolmogorov distribution
-fn ks_pvalue(d: f64, n: f64, alternative: &str) -> f64 {
-    if d <= 0.0 {
-        return 1.0;
-    }
-    match alternative {
-        "two-sided" => {
-            // Kolmogorov distribution: P(D_n > d) approximation
-            let z = d * n.sqrt();
-            if z < 0.27 {
-                return 1.0;
-            }
-            // Use sum of exponentials (Kolmogorov's formula)
-            let mut p = 0.0_f64;
-            for k in 1..100 {
-                let kf = k as f64;
-                let sign = if k % 2 == 0 { -1.0 } else { 1.0 };
-                let term = sign * (-2.0 * kf * kf * z * z).exp();
-                p += term;
-                if term.abs() < 1e-15 {
-                    break;
-                }
-            }
-            (2.0 * p).max(0.0).min(1.0)
-        }
-        _ => {
-            // One-sided: P(D+ > d) or P(D- > d) for one-sided
-            // Smirnov distribution approximation
-            let z = d * n.sqrt();
-            let p = (-2.0 * z * z).exp();
-            p.max(0.0).min(1.0)
-        }
-    }
 }
 
 // ========================================================================

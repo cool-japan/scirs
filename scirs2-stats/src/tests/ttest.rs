@@ -4,8 +4,9 @@
 //! two-sample (independent), and paired sample t-tests with various options.
 //! Following SciPy's stats module.
 
-use crate::distributions;
+use crate::correlation::pvalue::student_t;
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::Tail;
 use crate::{mean, std};
 use scirs2_core::ndarray::{Array1, ArrayView1};
 use scirs2_core::numeric::{Float, NumCast};
@@ -19,6 +20,16 @@ pub enum Alternative {
     Less,
     /// One-sided test: greater than the null hypothesis
     Greater,
+}
+
+impl From<Alternative> for Tail {
+    fn from(alternative: Alternative) -> Self {
+        match alternative {
+            Alternative::TwoSided => Tail::TwoSided,
+            Alternative::Less => Tail::Less,
+            Alternative::Greater => Tail::Greater,
+        }
+    }
 }
 
 /// Detailed result of a t-test
@@ -134,19 +145,7 @@ where
     // Calculate degrees of freedom (n - 1)
     let df = F::from(data.len() - 1).expect("Operation failed");
 
-    // Create a Student's t-distribution with df degrees of freedom
-    let t_dist = distributions::t(df, F::zero(), F::one())?;
-
-    // Calculate the p-value based on the alternative hypothesis
-    let p_value = match alternative {
-        Alternative::TwoSided => {
-            let abs_t = t_stat.abs();
-            F::from(2.0).expect("Failed to convert constant to float")
-                * (F::one() - t_dist.cdf(abs_t))
-        }
-        Alternative::Less => t_dist.cdf(t_stat),
-        Alternative::Greater => F::one() - t_dist.cdf(t_stat),
-    };
+    let p_value = student_t(t_stat, df, alternative.into());
 
     // Create additional info string
     let info = format!("mean={}, std_err={}, n={}", sample_mean, se, data.len());
@@ -297,19 +296,7 @@ where
         test_description = "Welch's t-test".to_string();
     }
 
-    // Create a Student's t-distribution with df degrees of freedom
-    let t_dist = distributions::t(df, F::zero(), F::one())?;
-
-    // Calculate the p-value based on the alternative hypothesis
-    let p_value = match alternative {
-        Alternative::TwoSided => {
-            let abs_t = t_stat.abs();
-            F::from(2.0).expect("Failed to convert constant to float")
-                * (F::one() - t_dist.cdf(abs_t))
-        }
-        Alternative::Less => t_dist.cdf(t_stat),
-        Alternative::Greater => F::one() - t_dist.cdf(t_stat),
-    };
+    let p_value = student_t(t_stat, df, alternative.into());
 
     // Create additional info string
     let info = format!(
@@ -447,7 +434,7 @@ where
     }
 
     // Perform one-sample t-test on the differences (testing if the mean difference is different from 0)
-    let one_sample_result = ttest_1samp(&paireddata.view(), F::zero(), alternative, "omit")?;
+    let one_sample_result = ttest_1samp(&paireddata.view(), F::zero(), alternative, "propagate")?;
 
     // Calculate means of both arrays for additional info
     let valid_a: Vec<F> = a.iter().filter(|&&x| !x.is_nan()).copied().collect();
@@ -470,7 +457,7 @@ where
         "Paired t-test: mean_a={}, mean_b={}, mean_diff={}, n_pairs={}",
         mean_a,
         mean_b,
-        one_sample_result.statistic * one_sample_result.statistic.signum(),
+        mean(&paireddata.view())?,
         paireddata.len()
     );
 
@@ -599,19 +586,7 @@ where
         test_description = "Welch's t-test".to_string();
     }
 
-    // Create a Student's t-distribution with df degrees of freedom
-    let t_dist = distributions::t(df, F::zero(), F::one())?;
-
-    // Calculate the p-value based on the alternative hypothesis
-    let p_value = match alternative {
-        Alternative::TwoSided => {
-            let abs_t = t_stat.abs();
-            F::from(2.0).expect("Failed to convert constant to float")
-                * (F::one() - t_dist.cdf(abs_t))
-        }
-        Alternative::Less => t_dist.cdf(t_stat),
-        Alternative::Greater => F::one() - t_dist.cdf(t_stat),
-    };
+    let p_value = student_t(t_stat, df, alternative.into());
 
     // Create additional info string
     let info = format!(

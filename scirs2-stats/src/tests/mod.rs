@@ -3,10 +3,9 @@
 //! This module provides functions for statistical hypothesis testing,
 //! following SciPy's `stats` module.
 
-use crate::distributions;
 use crate::error::{StatsError, StatsResult};
+use crate::rank_tests::{from_f64, ks, Tail};
 use crate::tests::ttest::{Alternative, TTestResult};
-use crate::{mean, std};
 use scirs2_core::ndarray::ArrayView1;
 use scirs2_core::numeric::{Float, NumCast};
 
@@ -45,10 +44,13 @@ pub use ttest::{
 ///
 /// * `x` - Input data
 /// * `popmean` - Population mean for null hypothesis
+/// * `alternative` - Alternative hypothesis about the mean of `x`
+/// * `nan_policy` - "propagate" (NaN in, NaN out), "raise" (an error) or "omit" (NaN are
+///   dropped)
 ///
 /// # Returns
 ///
-/// * A tuple containing (statistic, p-value)
+/// A [`TTestResult`] with the statistic, the p-value and the degrees of freedom
 ///
 /// # Examples
 ///
@@ -98,11 +100,14 @@ where
 ///
 /// * `x` - First input data
 /// * `y` - Second input data
-/// * `equal_var` - Whether to assume equal variances
+/// * `equal_var` - Whether to assume equal variances (Student) or not (Welch)
+/// * `alternative` - Alternative hypothesis about mean(`x`) - mean(`y`)
+/// * `nan_policy` - "propagate" (NaN in, NaN out), "raise" (an error) or "omit" (NaN are
+///   dropped)
 ///
 /// # Returns
 ///
-/// * A tuple containing (statistic, p-value)
+/// A [`TTestResult`] with the statistic, the p-value and the degrees of freedom
 ///
 /// # Examples
 ///
@@ -133,7 +138,7 @@ pub fn ttest_ind<F>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
     equal_var: bool,
-    _alternative: Alternative,
+    alternative: Alternative,
     nan_policy: &str,
 ) -> StatsResult<TTestResult<F>>
 where
@@ -147,76 +152,7 @@ where
         + 'static
         + scirs2_core::simd_ops::SimdUnifiedOps,
 {
-    // Check if the input arrays are empty
-    if x.is_empty() || y.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "Input arrays cannot be empty".to_string(),
-        ));
-    }
-
-    // Calculate sample means
-    let mean_x = mean(x)?;
-    let mean_y = mean(y)?;
-
-    // Calculate sample sizes
-    let n_x = F::from(x.len()).expect("Test operation failed");
-    let n_y = F::from(y.len()).expect("Test operation failed");
-
-    // Calculate sample standard deviations (with ddof=1 for unbiased estimator)
-    let std_x = std(x, 1, None)?;
-    let std_y = std(y, 1, None)?;
-
-    // Calculate t-statistic and degrees of freedom
-    let t_stat: F;
-    let df: F;
-
-    if equal_var {
-        // Pooled variance calculation (assuming equal variances)
-        let pooled_var = ((n_x - F::one()) * std_x * std_x + (n_y - F::one()) * std_y * std_y)
-            / (n_x + n_y - F::from(2.0).expect("Failed to convert constant to float"));
-
-        // Standard error calculation with pooled variance
-        let se = (pooled_var * (F::one() / n_x + F::one() / n_y)).sqrt();
-
-        // t-statistic
-        t_stat = (mean_x - mean_y) / se;
-
-        // Degrees of freedom (n_x + n_y - 2)
-        df = n_x + n_y - F::from(2.0).expect("Failed to convert constant to float");
-    } else {
-        // Welch's t-test (not assuming equal variances)
-
-        // Standard error calculation with separate variances
-        let var_x_over_n_x = (std_x * std_x) / n_x;
-        let var_y_over_n_y = (std_y * std_y) / n_y;
-        let se = (var_x_over_n_x + var_y_over_n_y).sqrt();
-
-        // t-statistic
-        t_stat = (mean_x - mean_y) / se;
-
-        // Welch-Satterthwaite degrees of freedom (approximate)
-        let numerator = (var_x_over_n_x + var_y_over_n_y).powi(2);
-        let denominator = (var_x_over_n_x.powi(2) / (n_x - F::one()))
-            + (var_y_over_n_y.powi(2) / (n_y - F::one()));
-
-        df = numerator / denominator;
-    }
-
-    // Create a Student's t-distribution with df degrees of freedom
-    let t_dist = distributions::t(df, F::zero(), F::one())?;
-
-    // Calculate the p-value (two-tailed test)
-    let abs_t = t_stat.abs();
-    let p_value =
-        F::from(2.0).expect("Failed to convert constant to float") * (F::one() - t_dist.cdf(abs_t));
-
-    Ok(TTestResult {
-        statistic: t_stat,
-        pvalue: p_value,
-        df,
-        alternative: Alternative::TwoSided,
-        info: None,
-    })
+    crate::tests::ttest::ttest_ind(x, y, equal_var, alternative, nan_policy)
 }
 
 /// Perform a paired t-test.
@@ -225,10 +161,13 @@ where
 ///
 /// * `x` - First input data
 /// * `y` - Second input data
+/// * `alternative` - Alternative hypothesis about the mean of `x - y`
+/// * `nan_policy` - "propagate" (NaN in, NaN out), "raise" (an error) or "omit" (pairs
+///   with a NaN are dropped)
 ///
 /// # Returns
 ///
-/// * A tuple containing (statistic, p-value)
+/// A [`TTestResult`] with the statistic, the p-value and the degrees of freedom
 ///
 /// # Examples
 ///
@@ -254,7 +193,7 @@ where
 pub fn ttest_rel<F>(
     x: &ArrayView1<F>,
     y: &ArrayView1<F>,
-    _alternative: Alternative,
+    alternative: Alternative,
     nan_policy: &str,
 ) -> StatsResult<TTestResult<F>>
 where
@@ -268,37 +207,7 @@ where
         + 'static
         + scirs2_core::simd_ops::SimdUnifiedOps,
 {
-    // Check if the input arrays are empty
-    if x.is_empty() || y.is_empty() {
-        return Err(StatsError::InvalidArgument(
-            "Input arrays cannot be empty".to_string(),
-        ));
-    }
-
-    // Check if the arrays have the same length
-    if x.len() != y.len() {
-        return Err(StatsError::DimensionMismatch(
-            "Input arrays must have the same length for paired t-test".to_string(),
-        ));
-    }
-
-    // Calculate the differences between paired observations
-    let mut differences = Vec::with_capacity(x.len());
-    for i in 0..x.len() {
-        differences.push(x[i] - y[i]);
-    }
-
-    // Convert the differences to an array view
-    let diff_array = scirs2_core::ndarray::Array1::from(differences);
-
-    // Perform a one-sample t-test on the differences
-    // (testing if the mean difference is different from 0)
-    ttest_1samp(
-        &diff_array.view(),
-        F::zero(),
-        Alternative::TwoSided,
-        "propagate",
-    )
+    crate::tests::ttest::ttest_rel(x, y, alternative, nan_policy)
 }
 
 /// Perform a Kolmogorov-Smirnov test.
@@ -345,99 +254,9 @@ where
         ));
     }
 
-    // Make a copy of the data for sorting
-    let mut data = Vec::with_capacity(x.len());
-    for &value in x.iter() {
-        data.push(value);
-    }
-
-    // Sort the data
-    data.sort_by(|a, b| a.partial_cmp(b).expect("Test operation failed"));
-
-    // Calculate the empirical CDF
-    let n = F::from(data.len()).expect("Test operation failed");
-
-    // Find the maximum absolute difference between empirical and theoretical CDFs
-    let mut d_plus = F::zero();
-    let mut d_minus = F::zero();
-
-    for (i, &value) in data.iter().enumerate() {
-        let i_f = F::from(i + 1).expect("Failed to convert to float");
-
-        // Empirical CDF at the current point
-        let ecdf = i_f / n;
-
-        // Theoretical CDF at the current point
-        let tcdf = cdf(value);
-
-        // Update maximum differences
-        let current_d_plus = ecdf - tcdf;
-        if current_d_plus > d_plus {
-            d_plus = current_d_plus;
-        }
-
-        let current_d_minus = tcdf - (i_f - F::one()) / n;
-        if current_d_minus > d_minus {
-            d_minus = current_d_minus;
-        }
-    }
-
-    // KS statistic is the maximum of the two differences
-    let ks_stat = if d_plus > d_minus { d_plus } else { d_minus };
-
-    // Calculate p-value using the Kolmogorov distribution approximation
-    let p_value = calculate_ks_p_value(ks_stat, n);
-
-    Ok((ks_stat, p_value))
-}
-
-/// Calculate the p-value for the Kolmogorov-Smirnov test
-#[allow(dead_code)]
-fn calculate_ks_p_value<F: Float + NumCast>(_ksstat: F, n: F) -> F {
-    // Use the asymptotic distribution approximation
-    // valid for large n (typically n > 35)
-
-    // For small samples, we should use the exact distribution,
-    // but here we'll use a common approximation
-
-    // Calculate the effective sample size
-    let n_effective = n;
-
-    // Calculate the test statistic
-    let z = _ksstat * n_effective.sqrt();
-
-    // Approximate p-value calculation
-    // Using the formula from Marsaglia et al. (2003)
-    if z < F::from(0.27).expect("Failed to convert constant to float") {
-        F::one()
-    } else if z < F::one() {
-        let z2 = z * z;
-        let z3 = z2 * z;
-        let z4 = z3 * z;
-        let z5 = z4 * z;
-        let z6 = z5 * z;
-
-        let p = F::one()
-            - F::from(2.506628275).expect("Failed to convert constant to float")
-                * (F::one() / z - F::from(1.0 / 3.0).expect("Failed to convert to float")
-                    + F::from(7.0 / 90.0).expect("Failed to convert to float") * z2
-                    - F::from(2.0 / 105.0).expect("Failed to convert to float") * z3
-                    + F::from(2.0 / 1575.0).expect("Failed to convert to float") * z4
-                    - F::from(2.0 / 14175.0).expect("Failed to convert to float") * z5
-                    + F::from(2.0 / 467775.0).expect("Failed to convert to float") * z6);
-
-        p.max(F::zero())
-    } else {
-        // For large z, use the exponential approximation
-        let z2 = z * z;
-        let two = F::from(2.0).expect("Failed to convert constant to float");
-        let mut p = two * (-z2).exp();
-
-        // Ensure the p-value is in the valid range [0, 1]
-        p = p.min(F::one()).max(F::zero());
-
-        p
-    }
+    let probabilities = x.iter().map(|&v| cdf(v).to_f64().unwrap_or(f64::NAN));
+    let (d, p) = ks::one_sample(probabilities.collect(), Tail::TwoSided)?;
+    Ok((from_f64(d), from_f64(p)))
 }
 
 /// Perform a Shapiro-Wilk test for normality.
@@ -491,7 +310,7 @@ where
 /// `Phi^{-1}((i - 3/8) / (n + 1/4))`. [`shapiro`] and [`shapiro_wilk`] use
 /// [`NormalScores::As111`]; pass [`NormalScores::Exact`] to reproduce
 /// `scipy.stats.shapiro` of SciPy 1.18 and later to rounding accuracy. W differs
-/// by about 1e-7 between the two, which matters for comparisons, not for
+/// by at most about 1e-7 between the two, which matters for comparisons, not for
 /// decisions.
 ///
 /// # Arguments

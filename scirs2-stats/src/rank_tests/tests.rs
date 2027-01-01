@@ -152,6 +152,21 @@ fn one_sample_ks_directions() {
     };
     assert_rel(d("greater"), 0.7, 1e-15, "D+");
     assert_rel(d("less"), 0.1, 1e-15, "D-");
+
+    let data = array![0.2, 0.5, -0.3, 0.1, -0.4, 0.3, -0.2, 0.0, 0.1, -0.1];
+    let cdf = scirs2_core::numeric::erf::norm_cdf;
+    for (alternative, want) in [
+        ("two-sided", 0.14540714641197172),
+        ("less", 0.07271322125430855),
+        ("greater", 0.12114696990441763),
+    ] {
+        let r = np::ks_1samp(&data.view(), cdf, alternative).expect("ks");
+        assert_rel(r.pvalue, want, 1e-11, alternative);
+    }
+    let (d, p) = tuple::kstest(&data.view(), cdf).expect("kstest");
+    assert_rel(d, 0.3445782583896758, 1e-13, "D");
+    assert_rel(p, 0.14540714641197172, 1e-11, "kstest");
+    assert!(tuple::kstest(&array![0.5, f64::NAN].view(), cdf).is_err());
 }
 
 #[test]
@@ -186,4 +201,69 @@ fn anderson_darling_far_tail() {
     spike.slice_mut(s![..3]).assign(&array![1.0, 2.0, 1e6]);
     let (a2, p) = tuple::anderson_darling(&spike.view()).expect("ad");
     assert!(a2.is_finite() && p < 1e-100, "{a2} {p}");
+}
+
+#[test]
+fn t_tests_honour_alternative_and_nan_policy() {
+    use crate::tests::ttest::{self, Alternative};
+    let x = array![5.1, 4.9, 6.2, 5.7, 5.5];
+    let y = array![4.8, 5.2, 5.1, 4.7, 4.9];
+    for (alternative, student, welch, paired) in [
+        (
+            Alternative::TwoSided,
+            0.060258615265009405,
+            0.07759558001591325,
+            0.10081841761484225,
+        ),
+        (
+            Alternative::Less,
+            0.9698706923674953,
+            0.9612022099920434,
+            0.9495907911925788,
+        ),
+        (
+            Alternative::Greater,
+            0.030129307632504702,
+            0.03879779000795663,
+            0.05040920880742113,
+        ),
+    ] {
+        let (a, b) = (x.view(), y.view());
+        let r = tuple::ttest_ind(&a, &b, true, alternative, "propagate").expect("t");
+        assert_rel(r.statistic, 2.18639609148307, 1e-12, "t");
+        assert_rel(r.pvalue, student, 1e-11, "Student");
+        assert_eq!(r.alternative, alternative);
+        let r = tuple::ttest_ind(&a, &b, false, alternative, "propagate").expect("t");
+        assert_rel(r.pvalue, welch, 1e-11, "Welch");
+        let r = tuple::ttest_rel(&a, &b, alternative, "propagate").expect("t");
+        assert_rel(r.pvalue, paired, 1e-11, "paired");
+
+        let with_nan = array![5.1, 4.9, 6.2, 5.7, 5.5, f64::NAN];
+        let longer = array![4.8, 5.2, 5.1, 4.7, 4.9, 1.0];
+        let (a, b) = (with_nan.view(), longer.view());
+        let r = tuple::ttest_rel(&a, &b, alternative, "omit").expect("t");
+        assert_rel(r.pvalue, paired, 1e-11, "omitted pair");
+        let r = tuple::ttest_rel(&a, &b, alternative, "propagate").expect("t");
+        assert!(r.statistic.is_nan() && r.pvalue.is_nan());
+        assert!(tuple::ttest_rel(&a, &b, alternative, "raise").is_err());
+        let r = tuple::ttest_ind(&a, &b, true, alternative, "propagate").expect("t");
+        assert!(r.pvalue.is_nan());
+        assert!(tuple::ttest_ind(&a, &b, true, alternative, "raise").is_err());
+    }
+
+    let low: Array1<f64> = (0..40).map(f64::from).collect();
+    let high = &low + 100.0;
+    let (a, b) = (low.view(), high.view());
+    let p = |alternative| {
+        let r = ttest::ttest_ind(&a, &b, true, alternative, "raise").expect("t");
+        r.pvalue
+    };
+    assert_rel(
+        p(Alternative::TwoSided),
+        2.6811299088643622e-52,
+        1e-9,
+        "tail",
+    );
+    let r = ttest::ttest_1samp(&a, -1000.0, Alternative::Greater, "raise").expect("t");
+    assert_rel(r.pvalue, 8.043475487023531e-78, 1e-9, "upper tail");
 }

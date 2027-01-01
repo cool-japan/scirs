@@ -55,6 +55,33 @@ pub(super) fn tail_probability<F: Float + NumCast>(r: F, df: F) -> F {
     F::from(tail_probability_f64(r_f64, df_f64)).unwrap_or_else(F::nan)
 }
 
+/// Tail probability of Student's t statistic itself, relative accuracy included.
+///
+/// `df` may be fractional (Welch). NaN in gives NaN out.
+pub(crate) fn student_t<F: Float + NumCast>(t: F, df: F, alternative: Tail) -> F {
+    let (Some(t), Some(df)) = (<f64 as NumCast>::from(t), <f64 as NumCast>::from(df)) else {
+        return F::nan();
+    };
+    if t.is_nan() || df.is_nan() || df <= 0.0 {
+        return F::nan();
+    }
+    let x = if t.is_infinite() {
+        0.0
+    } else {
+        // df / (df + t^2) without overflow of t^2
+        let scaled = t / df.sqrt();
+        1.0 / (1.0 + scaled * scaled)
+    };
+    let tail = 0.5 * beta_reg(df / 2.0, 0.5, x).clamp(0.0, 1.0);
+    let p = match alternative {
+        Tail::TwoSided => 2.0 * tail,
+        Tail::Greater if t > 0.0 => tail,
+        Tail::Less if t < 0.0 => tail,
+        _ => 1.0 - tail,
+    };
+    F::from(p).unwrap_or_else(F::nan)
+}
+
 /// Two-sided p-value `P(|T| >= |t|) = I_x(df/2, 1/2)` for a correlation `r`.
 ///
 /// Equal to twice [`tail_probability`], clamped to `[0, 1]`.

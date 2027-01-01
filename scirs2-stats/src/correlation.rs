@@ -6,7 +6,7 @@
 // Import the intraclass correlation module
 pub mod intraclass;
 // Shared, numerically stable p-value evaluation for every coefficient below
-mod pvalue;
+pub(crate) mod pvalue;
 
 use crate::error::StatsResult;
 use crate::error_standardization::ErrorMessages;
