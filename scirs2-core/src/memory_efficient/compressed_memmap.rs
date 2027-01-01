@@ -9,7 +9,7 @@
 //! partial loading of the data.
 
 use crate::error::{CoreError, CoreResult, ErrorContext};
-use ::ndarray::{Array, ArrayBase, Dimension, IxDyn, RawData};
+use ::ndarray::{Array, ArrayBase, Data, Dimension, IxDyn};
 
 #[cfg(feature = "memory_compression")]
 use oxiarc_lz4;
@@ -61,6 +61,69 @@ pub struct CompressedFileMetadata {
 
     /// Optional description
     pub description: Option<String>,
+}
+
+/// Bytes at the beginning of a file that hold the metadata or, if they do not fit, a
+/// [`MetadataLocation`]; the blocks follow. Zeros fill what is left.
+const HEADER_SIZE: usize = 1024;
+
+/// Where the metadata of a file with many blocks are: behind the last block
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct MetadataLocation {
+    metadata_offset: u64,
+    metadata_size: u64,
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> CoreResult<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|e| {
+        CoreError::ValueError(ErrorContext::new(format!(
+            "Failed to serialize metadata: {e}"
+        )))
+    })
+}
+
+fn read_metadata(file: &mut File) -> CoreResult<CompressedFileMetadata> {
+    let invalid = |e: &dyn std::fmt::Display| {
+        CoreError::ValueError(ErrorContext::new(format!(
+            "Failed to deserialize metadata: {e}"
+        )))
+    };
+    let mut header = vec![0u8; HEADER_SIZE];
+    file.read_exact(&mut header)?;
+    let used = header
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |last| last + 1);
+    header.truncate(used);
+    let metadata: CompressedFileMetadata =
+        if let Ok(location) = serde_json::from_slice::<MetadataLocation>(&header) {
+            let size = file.metadata()?.len();
+            let end = location.metadata_offset.checked_add(location.metadata_size);
+            if end.is_none_or(|end| end > size) {
+                return Err(invalid(&"the file is cut off"));
+            }
+            let mut json = vec![0u8; location.metadata_size as usize];
+            file.seek(SeekFrom::Start(location.metadata_offset))?;
+            file.read_exact(&mut json)?;
+            serde_json::from_slice(&json).map_err(|e| invalid(&e))?
+        } else {
+            serde_json::from_slice(&header).map_err(|e| invalid(&e))?
+        };
+    let blocks = metadata.num_blocks;
+    let elements: Option<usize> = metadata
+        .shape
+        .iter()
+        .try_fold(1_usize, |product, &axis| product.checked_mul(axis));
+    if metadata.block_size == 0
+        || elements != Some(metadata.num_elements)
+        || metadata.num_elements.div_ceil(metadata.block_size) != blocks
+        || metadata.block_offsets.len() != blocks
+        || metadata.block_compressed_sizes.len() != blocks
+        || metadata.block_uncompressed_sizes.len() != blocks
+    {
+        return Err(invalid(&"the numbers of blocks and elements do not match"));
+    }
+    Ok(metadata)
 }
 
 /// Supported compression algorithms
@@ -183,7 +246,7 @@ impl CompressedMemMapBuilder {
     ) -> CoreResult<CompressedMemMappedArray<A>>
     where
         A: Clone + Copy + 'static + Send + Sync,
-        S: RawData<Elem = A>,
+        S: Data<Elem = A>,
         D: Dimension,
     {
         // Get array information
@@ -191,8 +254,16 @@ impl CompressedMemMapBuilder {
         let num_elements = data.len();
         let element_size = std::mem::size_of::<A>();
 
+        if self.block_size == 0 {
+            return Err(CoreError::ValueError(ErrorContext::new(
+                "The block size must be positive",
+            )));
+        }
+        // The elements in row-major order, whatever the memory layout is
+        let ordered = data.as_standard_layout();
+
         // Calculate block information
-        let block_size = self.block_size.min(num_elements);
+        let block_size = self.block_size.min(num_elements).max(1);
         let num_blocks = num_elements.div_ceil(block_size);
 
         // Prepare metadata
@@ -221,11 +292,11 @@ impl CompressedMemMapBuilder {
             .open(path)?;
 
         // Reserve space for metadata (will write it after compression)
-        let metadata_placeholder = vec![0u8; 1024];
+        let metadata_placeholder = vec![0u8; HEADER_SIZE];
         file.write_all(&metadata_placeholder)?;
 
         // Compress each block
-        let data_ptr = data.as_ptr() as *const u8;
+        let data_ptr = ordered.as_ptr() as *const u8;
         let mut current_offset = metadata_placeholder.len() as u64;
 
         for blockidx in 0..num_blocks {
@@ -273,29 +344,20 @@ impl CompressedMemMapBuilder {
         }
 
         // Write the metadata at the beginning of the file
-        let metadata_json = serde_json::to_string(&metadata).map_err(|e| {
-            CoreError::ValueError(ErrorContext::new(format!(
-                "Failed to serialize metadata: {}",
-                e
-            )))
-        })?;
-        let mut metadata_bytes = metadata_json.into_bytes();
-
-        // Ensure the metadata fits in the reserved space
-        if metadata_bytes.len() > metadata_placeholder.len() {
-            return Err(CoreError::ValueError(ErrorContext::new(format!(
-                "Metadata size ({} bytes) exceeds reserved space ({} bytes)",
-                metadata_bytes.len(),
-                metadata_placeholder.len()
-            ))));
+        let mut header = to_json(&metadata)?;
+        if header.len() > HEADER_SIZE {
+            // The file position is behind the last block.
+            file.write_all(&header)?;
+            header = to_json(&MetadataLocation {
+                metadata_offset: current_offset,
+                metadata_size: header.len() as u64,
+            })?;
         }
-
-        // Pad the metadata to the reserved size
-        metadata_bytes.resize(metadata_placeholder.len(), 0);
+        header.resize(HEADER_SIZE, 0);
 
         // Write the metadata
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&metadata_bytes)?;
+        file.write_all(&header)?;
 
         // Create and return the compressed memory-mapped array
         let compressed_mmap = CompressedMemMappedArray::open_impl(
@@ -401,22 +463,7 @@ impl<A: Clone + Copy + 'static + Send + Sync> CompressedMemMappedArray<A> {
         // Open the file
         let mut file = File::open(&path)?;
 
-        // Read the metadata from the beginning of the file
-        let mut metadata_bytes = vec![0u8; 1024];
-        file.read_exact(&mut metadata_bytes)?;
-
-        // Parse the metadata
-        // from_utf8_lossy doesn't return an error, it replaces invalid utf8 sequences
-        let metadata_json = String::from_utf8_lossy(&metadata_bytes)
-            .trim_end_matches('\0')
-            .to_string();
-        let metadata: CompressedFileMetadata =
-            serde_json::from_str(&metadata_json).map_err(|e| {
-                CoreError::ValueError(ErrorContext::new(format!(
-                    "Failed to deserialize metadata: {}",
-                    e
-                )))
-            })?;
+        let metadata = read_metadata(&mut file)?;
 
         // Check that the element _size matches
         let expected_element_size = std::mem::size_of::<A>();
@@ -562,7 +609,8 @@ impl<A: Clone + Copy + 'static + Send + Sync> CompressedMemMappedArray<A> {
 
         // Interpret bytes as elements (this is safe because A is Copy)
         for chunk in block_bytes.chunks_exact(std::mem::size_of::<A>()) {
-            let element = unsafe { *(chunk.as_ptr() as *const A) };
+            // The bytes need not be aligned for `A`.
+            let element = unsafe { (chunk.as_ptr() as *const A).read_unaligned() };
             elements.push(element);
         }
 
@@ -878,6 +926,11 @@ impl<A: Clone + Copy + 'static + Send + Sync> CompressedMemMappedArray<A> {
     {
         // Determine block layout
         let block_size = custom_block_size.unwrap_or(self.metadata.block_size);
+        if block_size == 0 {
+            return Err(CoreError::ValueError(ErrorContext::new(
+                "The block size must be positive",
+            )));
+        }
         let num_elements = self.metadata.num_elements;
         let num_blocks = num_elements.div_ceil(block_size);
 
@@ -906,6 +959,11 @@ impl<A: Clone + Copy + 'static + Send + Sync> CompressedMemMappedArray<A> {
     {
         // Determine block layout
         let block_size = custom_block_size.unwrap_or(self.metadata.block_size);
+        if block_size == 0 {
+            return Err(CoreError::ValueError(ErrorContext::new(
+                "The block size must be positive",
+            )));
+        }
         let num_elements = self.metadata.num_elements;
         let num_blocks = num_elements.div_ceil(block_size);
 
@@ -1226,6 +1284,40 @@ mod tests {
         for i in 0..1000 {
             assert_eq!(array[crate::ndarray::IxDyn(&[i])], i as f64);
         }
+    }
+
+    /// The metadata of 1,000 blocks need far more than the 1,024 bytes of the header.
+    #[test]
+    fn test_many_blocks() {
+        let dir = tempdir().expect("a temporary directory");
+        let path = dir.path().join("many.cmm");
+        let data = Array2::<f64>::from_shape_fn((100, 40), |(i, j)| i as f64 * 0.5 - j as f64);
+        let builder = CompressedMemMapBuilder::new()
+            .with_block_size(4)
+            .with_cache_size(8);
+        let created = builder.create(&data, &path).expect("created");
+        let opened = CompressedMemMappedArray::<f64>::open(&path).expect("opened");
+        for array in [created, opened] {
+            assert_eq!(array.num_blocks(), 1000);
+            let all = array.readonly_array().expect("read");
+            assert_eq!(all, data.clone().into_dyn());
+            assert_eq!(array.get(&[99, 39]).expect("read"), 10.5);
+            let part = array.slice(&[(3, 90), (1, 3)]).expect("read");
+            assert_eq!(part, data.slice(crate::s![3..90, 1..3]).into_dyn());
+        }
+
+        // Few blocks in any memory layout, and no elements at all
+        let turned = data.t();
+        let few = CompressedMemMapBuilder::new().create(&turned, &path);
+        let few = few.expect("created").readonly_array().expect("read");
+        assert_eq!(few, turned.into_dyn());
+        let none = CompressedMemMapBuilder::new().create(&Array2::<f64>::zeros((0, 3)), &path);
+        let none = none.expect("created").readonly_array().expect("read");
+        assert_eq!(none.shape(), [0, 3]);
+        assert!(CompressedMemMapBuilder::new()
+            .with_block_size(0)
+            .create(&data, &path)
+            .is_err());
     }
 
     #[test]

@@ -89,18 +89,71 @@
 //!
 //! ## Limitations
 //!
-//! - Currently only works with 1D arrays (1-dimensional arrays only)
-//! - For mutating operations, the module uses direct file I/O to ensure changes are
-//!   properly persisted to disk, which may be slower than memory-only operations
+//! - The chunks of an array with more than one dimension are parts of its elements in row-major
+//!   order, as `as_slice` gives them; a chunk can begin in the middle of a row
+//! - The functions that change the chunks panic for an array that is open for reading only
 
 use crate::memory_efficient::chunked::ChunkingStrategy;
 use crate::memory_efficient::memmap::MemoryMappedArray;
 use ::ndarray::Array1;
-use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::ops::Range;
 
 #[cfg(feature = "parallel")]
 use crate::parallel_ops::*;
+
+/// The elements that belong to each chunk
+fn chunk_ranges<A>(
+    size: usize,
+    strategy: ChunkingStrategy,
+) -> impl ExactSizeIterator<Item = Range<usize>> {
+    let (count, length) = match strategy {
+        ChunkingStrategy::NumChunks(count) => (count.min(size), 0),
+        ChunkingStrategy::Fixed(length) => (0, length.max(1)),
+        ChunkingStrategy::FixedBytes(bytes) => (0, (bytes / size_of::<A>().max(1)).max(1)),
+        ChunkingStrategy::Auto | ChunkingStrategy::Advanced(_) => (0, (size / 100).max(1)),
+    };
+    let chunks = if length == 0 {
+        count
+    } else {
+        size.div_ceil(length)
+    };
+    (0..chunks).map(move |index| {
+        if length == 0 {
+            // The first chunks are longer by one element if the size is not a multiple.
+            let (even, rest) = (size / count, size % count);
+            let start = index * even + index.min(rest);
+            start..start + even + usize::from(index < rest)
+        } else {
+            index * length..((index + 1) * length).min(size)
+        }
+    })
+}
+
+/// The chunks as slices that can be changed independently of each other
+fn split_chunks<A: Clone + Copy + 'static + Send + Sync>(
+    array: &mut MemoryMappedArray<A>,
+    strategy: ChunkingStrategy,
+) -> Vec<&mut [A]> {
+    let size = array.size;
+    let view = match array.as_array_mut::<::ndarray::IxDyn>() {
+        Ok(view) => view,
+        Err(error) => panic!("the chunks of this array cannot be changed: {error}"),
+    };
+    let mut rest = view.into_slice().unwrap_or_default();
+    chunk_ranges::<A>(size, strategy)
+        .map(|range| {
+            let (chunk, after) = std::mem::take(&mut rest).split_at_mut(range.len());
+            rest = after;
+            chunk
+        })
+        .collect()
+}
+
+fn write_back<A: Clone + Copy + 'static + Send + Sync>(array: &mut MemoryMappedArray<A>) {
+    if let Err(error) = array.flush() {
+        panic!("the changed chunks cannot be written to the file: {error}");
+    }
+}
 
 /// Extension trait for MemoryMappedArray to enable chunked processing of large datasets.
 ///
@@ -126,7 +179,8 @@ pub trait MemoryMappedChunks<A: Clone + Copy + 'static + Send + Sync> {
     ///
     /// // Create a memory-mapped array with 100 elements
     /// let data = Array1::<f64>::linspace(0., 99., 100);
-    /// let file_path = "example.bin";  // In practice, use a proper temporary path
+    /// let dir = tempfile::tempdir().expect("a temporary directory");
+    /// let file_path = dir.path().join("example.bin");
     /// let mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
     ///
     /// // Check how many chunks we'll get with different strategies
@@ -158,7 +212,8 @@ pub trait MemoryMappedChunks<A: Clone + Copy + 'static + Send + Sync> {
     ///
     /// // Create a memory-mapped array with 20 elements (small numbers to avoid overflow)
     /// let data = Array1::<f64>::from_vec((0..20).map(|x| x as f64).collect());
-    /// let file_path = "example.bin";  // In practice, use a proper temporary path
+    /// let dir = tempfile::tempdir().expect("a temporary directory");
+    /// let file_path = dir.path().join("example.bin");
     /// let mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
     ///
     /// // Calculate the sum of each chunk
@@ -194,7 +249,8 @@ pub trait MemoryMappedChunks<A: Clone + Copy + 'static + Send + Sync> {
     ///
     /// // Create a memory-mapped array with 100 zeros
     /// let data = Array1::<f64>::zeros(100);
-    /// let file_path = "example.bin";  // In practice, use a proper temporary path
+    /// let dir = tempfile::tempdir().expect("a temporary directory");
+    /// let file_path = dir.path().join("example.bin");
     /// let mut mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
     ///
     /// // Modify each chunk: set elements to their index
@@ -210,11 +266,12 @@ pub trait MemoryMappedChunks<A: Clone + Copy + 'static + Send + Sync> {
     /// // Now the array contains [0, 1, 2, ..., 99]
     /// ```
     ///
-    /// # Notes
+    /// The changes are in the file when this function returns, except for an array with the mode
+    /// `CopyOnWrite`.
     ///
-    /// This method uses direct file I/O to ensure changes are properly persisted to disk,
-    /// which may be slower than memory-only operations but is more reliable for ensuring
-    /// data is properly saved, especially with large datasets.
+    /// # Panics
+    ///
+    /// If the array is open for reading only, or if the changes cannot be written to the file
     fn process_chunks_mut<F>(&mut self, strategy: ChunkingStrategy, f: F)
     where
         F: Fn(&mut [A], usize);
@@ -252,7 +309,8 @@ pub trait MemoryMappedChunksParallel<A: Clone + Copy + 'static + Send + Sync + S
     ///
     /// // Create a memory-mapped array with 20 elements (small numbers to avoid overflow)
     /// let data = Array1::<i32>::from_vec((1..=20).collect());
-    /// let file_path = "example.bin";  // In practice, use a proper temporary path
+    /// let dir = tempfile::tempdir().expect("a temporary directory");
+    /// let file_path = dir.path().join("example.bin");
     /// let mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
     ///
     /// // Calculate the sum of each chunk in parallel
@@ -290,7 +348,8 @@ pub trait MemoryMappedChunksParallel<A: Clone + Copy + 'static + Send + Sync + S
     ///
     /// // Create a memory-mapped array with 100 zeros
     /// let data = Array1::<f64>::zeros(100);
-    /// let file_path = "example.bin";  // In practice, use a proper temporary path
+    /// let dir = tempfile::tempdir().expect("a temporary directory");
+    /// let file_path = dir.path().join("example.bin");
     /// let mut mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
     ///
     /// // Modify each chunk in parallel: set elements to their index
@@ -305,17 +364,15 @@ pub trait MemoryMappedChunksParallel<A: Clone + Copy + 'static + Send + Sync + S
     /// # }
     /// ```
     ///
-    /// # Notes
+    /// # Panics
     ///
-    /// Even when used in parallel, this method ensures that file writes are safe
-    /// and do not conflict with each other by collecting all modifications and
-    /// applying them sequentially.
+    /// If the array is open for reading only, or if the changes cannot be written to the file
     fn process_chunks_mut_parallel<F>(&mut self, strategy: ChunkingStrategy, f: F)
     where
         F: Fn(&mut [A], usize) + Send + Sync;
 }
 
-/// Iterator over chunks of a memory-mapped array (for 1D arrays only).
+/// Iterator over chunks of a memory-mapped array in row-major order.
 ///
 /// This iterator provides a convenient way to process a memory-mapped array in chunks,
 /// returning each chunk as an `Array1<A>`. It's particularly useful for operations where
@@ -329,7 +386,8 @@ pub trait MemoryMappedChunksParallel<A: Clone + Copy + 'static + Send + Sync + S
 ///
 /// // Create a memory-mapped array
 /// let data = Array1::<f64>::linspace(0., 99., 100);
-/// let file_path = "example.bin";  // In practice, use a proper temporary path
+/// let dir = tempfile::tempdir().expect("a temporary directory");
+/// let file_path = dir.path().join("example.bin");
 /// let mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
 ///
 /// // Process chunks using iterator
@@ -348,12 +406,8 @@ where
 {
     /// Reference to the memory-mapped array
     array: &'a MemoryMappedArray<A>,
-    /// Current chunk index
-    current_idx: usize,
-    /// Total number of chunks
-    total_chunks: usize,
-    /// Chunking strategy
-    strategy: ChunkingStrategy,
+    /// The chunks that are left
+    ranges: std::vec::IntoIter<Range<usize>>,
 }
 
 impl<A> Iterator for ChunkIter<'_, A>
@@ -363,43 +417,13 @@ where
     type Item = Array1<A>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current_idx >= self.total_chunks {
-            None
-        } else {
-            let chunk_idx = self.current_idx;
-            self.current_idx += 1;
-
-            // Get chunk start/end indices
-            let chunk_size = match self.strategy {
-                ChunkingStrategy::Fixed(size) => size,
-                ChunkingStrategy::NumChunks(n) => self.array.size.div_ceil(n),
-                ChunkingStrategy::Auto => (self.array.size / 100).max(1),
-                ChunkingStrategy::FixedBytes(bytes) => {
-                    let element_size = std::mem::size_of::<A>();
-                    let elements_per_chunk = bytes / element_size;
-                    elements_per_chunk.max(1)
-                }
-                ChunkingStrategy::Advanced(_) => {
-                    // For advanced strategies, fall back to auto sizing
-                    (self.array.size / 100).max(1)
-                }
-            };
-
-            let start_idx = chunk_idx * chunk_size;
-            let end_idx = (start_idx + chunk_size).min(self.array.size);
-
-            // Get the array data to return a chunk
-            if let Ok(array_1d) = self.array.as_array::<crate::ndarray::Ix1>() {
-                Some(array_1d.slice(crate::s![start_idx..end_idx]).to_owned())
-            } else {
-                None
-            }
-        }
+        let range = self.ranges.next()?;
+        let chunk = self.array.as_slice().get(range)?;
+        Some(Array1::from(chunk.to_vec()))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.total_chunks - self.current_idx;
-        (remaining, Some(remaining))
+        self.ranges.size_hint()
     }
 }
 
@@ -411,7 +435,7 @@ impl<A> ExactSizeIterator for ChunkIter<'_, A> where A: Clone + Copy + 'static +
 /// of the array, which provides a convenient way to process large arrays sequentially
 /// in smaller, manageable pieces.
 pub trait MemoryMappedChunkIter<A: Clone + Copy + 'static + Send + Sync> {
-    /// Create an iterator over chunks of the array (for 1D arrays only).
+    /// Create an iterator over chunks of the array in row-major order.
     ///
     /// This method returns an iterator that yields chunks of the array as
     /// `Array1<A>` values, making it easy to process the array in smaller pieces.
@@ -432,7 +456,8 @@ pub trait MemoryMappedChunkIter<A: Clone + Copy + 'static + Send + Sync> {
     ///
     /// // Create a memory-mapped array
     /// let data = Array1::<f64>::linspace(0., 99., 100);
-    /// let file_path = "example.bin";  // In practice, use a proper temporary path
+    /// let dir = tempfile::tempdir().expect("a temporary directory");
+    /// let file_path = dir.path().join("example.bin");
     /// let mmap = create_mmap(&data, file_path.as_ref(), AccessMode::Write, 0).expect("Operation failed");
     ///
     /// // Create a chunk iterator with chunks of size 25
@@ -451,158 +476,28 @@ impl<A: Clone + Copy + 'static + Send + Sync + Send + Sync> MemoryMappedChunks<A
     for MemoryMappedArray<A>
 {
     fn chunk_count(&self, strategy: ChunkingStrategy) -> usize {
-        match strategy {
-            ChunkingStrategy::Fixed(size) => {
-                // Calculate how many chunks of the given size we need
-                self.size.div_ceil(size)
-            }
-            ChunkingStrategy::NumChunks(n) => {
-                // Number of chunks is explicitly specified
-                n
-            }
-            ChunkingStrategy::Auto => {
-                // Determine a reasonable chunk size based on the array size
-                let total_elements = self.size;
-                let optimal_chunk_size = (total_elements / 100).max(1);
-                total_elements.div_ceil(optimal_chunk_size)
-            }
-            ChunkingStrategy::FixedBytes(bytes) => {
-                // Calculate how many chunks based on bytes
-                let element_size = std::mem::size_of::<A>();
-                let elements_per_chunk = bytes / element_size;
-                let elements_per_chunk = elements_per_chunk.max(1); // Ensure at least 1 element per chunk
-                self.size.div_ceil(elements_per_chunk)
-            }
-            ChunkingStrategy::Advanced(_) => {
-                // For advanced strategies, fall back to auto sizing
-                let total_elements = self.size;
-                let optimal_chunk_size = (total_elements / 100).max(1);
-                total_elements.div_ceil(optimal_chunk_size)
-            }
-        }
+        chunk_ranges::<A>(self.size, strategy).len()
     }
 
     fn process_chunks<F, R>(&self, strategy: ChunkingStrategy, f: F) -> Vec<R>
     where
         F: Fn(&[A], usize) -> R,
     {
-        let total_chunks = self.chunk_count(strategy);
-        let mut results = Vec::with_capacity(total_chunks);
-
-        // Process each chunk by copying the data
-        for chunk_idx in 0..total_chunks {
-            // Calculate chunk size and indices
-            let chunk_size = match strategy {
-                ChunkingStrategy::Fixed(size) => size,
-                ChunkingStrategy::NumChunks(n) => self.size.div_ceil(n),
-                ChunkingStrategy::Auto => {
-                    let total_elements = self.size;
-                    (total_elements / 100).max(1)
-                }
-                ChunkingStrategy::FixedBytes(bytes) => {
-                    let element_size = std::mem::size_of::<A>();
-                    let elements_per_chunk = bytes / element_size;
-                    elements_per_chunk.max(1)
-                }
-                ChunkingStrategy::Advanced(_) => {
-                    // For advanced strategies, fall back to auto sizing
-                    let total_elements = self.size;
-                    (total_elements / 100).max(1)
-                }
-            };
-
-            let start_idx = chunk_idx * chunk_size;
-            let end_idx = (start_idx + chunk_size).min(self.size);
-
-            // Get the data for this chunk
-            if let Ok(array_1d) = self.as_array::<crate::ndarray::Ix1>() {
-                // Copy the data to a new array to avoid lifetime issues
-                let chunk_data = array_1d.slice(crate::s![start_idx..end_idx]).to_vec();
-
-                // Process the chunk data
-                results.push(f(&chunk_data, chunk_idx));
-            }
-        }
-
-        results
+        let data = self.as_slice();
+        chunk_ranges::<A>(data.len(), strategy)
+            .enumerate()
+            .map(|(index, range)| f(&data[range], index))
+            .collect()
     }
 
     fn process_chunks_mut<F>(&mut self, strategy: ChunkingStrategy, f: F)
     where
         F: Fn(&mut [A], usize),
     {
-        let total_chunks = self.chunk_count(strategy);
-        let element_size = std::mem::size_of::<A>();
-
-        // Process each chunk
-        for chunk_idx in 0..total_chunks {
-            // Calculate chunk size and indices
-            let chunk_size = match strategy {
-                ChunkingStrategy::Fixed(size) => size,
-                ChunkingStrategy::NumChunks(n) => self.size.div_ceil(n),
-                ChunkingStrategy::Auto => {
-                    let total_elements = self.size;
-                    (total_elements / 100).max(1)
-                }
-                ChunkingStrategy::FixedBytes(bytes) => {
-                    let elements_per_chunk = bytes / element_size;
-                    elements_per_chunk.max(1)
-                }
-                ChunkingStrategy::Advanced(_) => {
-                    // For advanced strategies, fall back to auto sizing
-                    let total_elements = self.size;
-                    (total_elements / 100).max(1)
-                }
-            };
-
-            let start_idx = chunk_idx * chunk_size;
-            let end_idx = (start_idx + chunk_size).min(self.size);
-
-            // Get a copy of the data for this chunk
-            let mut chunk_data = Vec::with_capacity(end_idx - start_idx);
-
-            // Obtain the data safely through the memory mapping
-            if let Ok(array_1d) = self.as_array::<crate::ndarray::Ix1>() {
-                chunk_data.extend_from_slice(
-                    array_1d
-                        .slice(crate::s![start_idx..end_idx])
-                        .as_slice()
-                        .expect("Operation failed"),
-                );
-            } else {
-                continue;
-            }
-
-            // Process the chunk data with the provided function
-            f(&mut chunk_data, chunk_idx);
-
-            // Write the modified data back to the file directly
-            // This is the most reliable way to ensure changes are persisted
-            let file_path = &self.file_path;
-
-            if let Ok(mut file) = OpenOptions::new().write(true).open(file_path) {
-                // Calculate the effective offset (header + data offset + element position)
-                let effective_offset = self.offset + start_idx * element_size;
-
-                // Seek to the position and write the data
-                if file.seek(SeekFrom::Start(effective_offset as u64)).is_ok() {
-                    // Convert the chunk data to bytes
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            chunk_data.as_ptr() as *const u8,
-                            chunk_data.len() * element_size,
-                        )
-                    };
-
-                    // Write the bytes to the file
-                    let _ = file.write_all(bytes);
-                    let _ = file.flush();
-                }
-            }
+        for (index, chunk) in split_chunks(self, strategy).into_iter().enumerate() {
+            f(chunk, index);
         }
-
-        // Reload the memory mapping to ensure changes are visible
-        let _ = self.reload();
+        write_back(self);
     }
 }
 
@@ -616,152 +511,37 @@ impl<A: Clone + Copy + 'static + Send + Sync + Send + Sync> MemoryMappedChunksPa
         F: Fn(&[A], usize) -> R + Send + Sync,
         R: Send,
     {
-        // First, generate all the chunk indices and sizes
-        let total_chunks = self.chunk_count(strategy);
-        let chunks_info: Vec<_> = (0..total_chunks)
-            .map(|chunk_idx| {
-                let chunk_size = match strategy {
-                    ChunkingStrategy::Fixed(size) => size,
-                    ChunkingStrategy::NumChunks(n) => self.size.div_ceil(n),
-                    ChunkingStrategy::Auto => {
-                        let total_elements = self.size;
-                        (total_elements / 100).max(1)
-                    }
-                    ChunkingStrategy::FixedBytes(bytes) => {
-                        let element_size = std::mem::size_of::<A>();
-                        let elements_per_chunk = bytes / element_size;
-                        elements_per_chunk.max(1)
-                    }
-                    ChunkingStrategy::Advanced(_) => {
-                        // For advanced strategies, fall back to auto sizing
-                        let total_elements = self.size;
-                        (total_elements / 100).max(1)
-                    }
-                };
-
-                let start_idx = chunk_idx * chunk_size;
-                let end_idx = (start_idx + chunk_size).min(self.size);
-
-                (chunk_idx, start_idx, end_idx)
-            })
+        let data = self.as_slice();
+        let chunks: Vec<_> = chunk_ranges::<A>(data.len(), strategy)
+            .enumerate()
             .collect();
-
-        // Get the full array data
-        let array_1d = match self.as_array::<crate::ndarray::Ix1>() {
-            Ok(arr) => arr,
-            Err(_) => return Vec::new(),
-        };
-
-        // Process chunks in parallel
-        let results: Vec<_> = chunks_info
+        chunks
             .into_par_iter()
-            .map(|(chunk_idx, start_idx, end_idx)| {
-                // Copy the data for this chunk
-                let chunk_data = array_1d.slice(crate::s![start_idx..end_idx]).to_vec();
-
-                // Process the chunk and return the result
-                f(&chunk_data, chunk_idx)
-            })
-            .collect();
-
-        results
+            .map(|(index, range)| f(&data[range], index))
+            .collect()
     }
 
     fn process_chunks_mut_parallel<F>(&mut self, strategy: ChunkingStrategy, f: F)
     where
         F: Fn(&mut [A], usize) + Send + Sync,
     {
-        let total_chunks = self.chunk_count(strategy);
-        let element_size = std::mem::size_of::<A>();
-
-        // First, generate all the chunk indices and sizes
-        let chunks_info: Vec<_> = (0..total_chunks)
-            .map(|chunk_idx| {
-                let chunk_size = match strategy {
-                    ChunkingStrategy::Fixed(size) => size,
-                    ChunkingStrategy::NumChunks(n) => self.size.div_ceil(n),
-                    ChunkingStrategy::Auto => {
-                        let total_elements = self.size;
-                        (total_elements / 100).max(1)
-                    }
-                    ChunkingStrategy::FixedBytes(bytes) => {
-                        let elements_per_chunk = bytes / element_size;
-                        elements_per_chunk.max(1)
-                    }
-                    ChunkingStrategy::Advanced(_) => {
-                        // For advanced strategies, fall back to auto sizing
-                        let total_elements = self.size;
-                        (total_elements / 100).max(1)
-                    }
-                };
-
-                let start_idx = chunk_idx * chunk_size;
-                let end_idx = (start_idx + chunk_size).min(self.size);
-
-                (chunk_idx, start_idx, end_idx)
-            })
+        let chunks: Vec<_> = split_chunks(self, strategy)
+            .into_iter()
+            .enumerate()
             .collect();
-
-        // Get reference to the file path for the closures
-        let file_path = self.file_path.clone();
-        let offset = self.offset;
-
-        // Get the full array data
-        let array_1d = match self.as_array::<crate::ndarray::Ix1>() {
-            Ok(arr) => arr,
-            Err(_) => return,
-        };
-
-        // Process chunks in parallel and collect the modified data
-        let modifications: Vec<_> = chunks_info
+        chunks
             .into_par_iter()
-            .map(|(chunk_idx, start_idx, end_idx)| {
-                // Copy the data for this chunk
-                let mut chunk_data = array_1d.slice(crate::s![start_idx..end_idx]).to_vec();
-
-                // Process the chunk data with the provided function
-                f(&mut chunk_data, chunk_idx);
-
-                // Return the chunk index, start index, and modified data
-                (chunk_idx, start_idx, chunk_data)
-            })
-            .collect();
-
-        // Apply all modifications to the file sequentially to avoid conflicts
-        for (_, start_idx, chunk_data) in modifications {
-            if let Ok(mut file) = OpenOptions::new().write(true).open(&file_path) {
-                // Calculate the effective offset
-                let effective_offset = offset + start_idx * element_size;
-
-                // Seek to the position and write the data
-                if file.seek(SeekFrom::Start(effective_offset as u64)).is_ok() {
-                    // Convert the chunk data to bytes
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            chunk_data.as_ptr() as *const u8,
-                            chunk_data.len() * element_size,
-                        )
-                    };
-
-                    // Write the bytes to the file
-                    let _ = file.write_all(bytes);
-                    let _ = file.flush();
-                }
-            }
-        }
-
-        // Reload the memory mapping to ensure changes are visible
-        let _ = self.reload();
+            .for_each(|(index, chunk)| f(chunk, index));
+        write_back(self);
     }
 }
 
 impl<A: Clone + Copy + 'static + Send + Sync> MemoryMappedChunkIter<A> for MemoryMappedArray<A> {
     fn chunks(&self, strategy: ChunkingStrategy) -> ChunkIter<A> {
+        let ranges: Vec<_> = chunk_ranges::<A>(self.size, strategy).collect();
         ChunkIter {
             array: self,
-            current_idx: 0,
-            total_chunks: self.chunk_count(strategy),
-            strategy,
+            ranges: ranges.into_iter(),
         }
     }
 }

@@ -100,20 +100,72 @@ struct MemoryMappedHeader {
     total_elements: usize,
 }
 
+fn io_error(error: std::io::Error) -> CoreError {
+    CoreError::IoError(
+        ErrorContext::new(error.to_string()).with_location(ErrorLocation::new(file!(), line!())),
+    )
+}
+
+fn invalid(message: String) -> CoreError {
+    CoreError::ValidationError(
+        ErrorContext::new(message).with_location(ErrorLocation::new(file!(), line!())),
+    )
+}
+
+/// The mapping of a part of a file; the second one is set if the mode allows changes
+fn map_file(
+    path: &Path,
+    mode: AccessMode,
+    offset: usize,
+    bytes: usize,
+    align: usize,
+) -> Result<(Option<Mmap>, Option<MmapMut>), CoreError> {
+    // The mapping begins at a page, so that the offset alone decides about the alignment.
+    if offset % align != 0 {
+        return Err(invalid(format!(
+            "The data begin at the byte {offset} of the file, which is not a multiple of their \
+             alignment {align}"
+        )));
+    }
+    let writable = matches!(mode, AccessMode::ReadWrite | AccessMode::Write);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .open(path)
+        .map_err(io_error)?;
+    let available = file.metadata().map_err(io_error)?.len() as usize;
+    let needed = offset
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("The size of the array overflows".to_string()))?;
+    if needed > available {
+        // An access behind the end of the file would end the program.
+        return Err(invalid(format!(
+            "File too small: need {needed} bytes, but file is only {available} bytes"
+        )));
+    }
+    let mut options = MmapOptions::new();
+    options.offset(offset as u64).len(bytes);
+    // SAFETY: the mapped part lies inside of the file. That no other process makes the file
+    // shorter is the condition of every memory mapping.
+    unsafe {
+        Ok(match mode {
+            AccessMode::ReadOnly => (Some(options.map(&file).map_err(io_error)?), None),
+            AccessMode::ReadWrite | AccessMode::Write => {
+                (None, Some(options.map_mut(&file).map_err(io_error)?))
+            }
+            AccessMode::CopyOnWrite => (None, Some(options.map_copy(&file).map_err(io_error)?)),
+        })
+    }
+}
+
 impl<A> Clone for MemoryMappedArray<A>
 where
     A: Clone + Copy + 'static + Send + Sync,
 {
+    /// A new mapping of the same file, see [`Self::clone_ref`]
     fn clone(&self) -> Self {
-        // Create a new memory mapping with the same parameters
-        // This is safe because we're creating a new mapping to the same file
-        Self::new::<crate::ndarray::OwnedRepr<A>, IxDyn>(
-            None,
-            &self.file_path,
-            self.mode,
-            self.offset,
-        )
-        .expect("Failed to clone memory mapped array")
+        self.clone_ref()
+            .expect("Failed to clone memory mapped array")
     }
 }
 
@@ -122,74 +174,42 @@ where
     A: Clone + Copy + 'static + Send + Sync + Send + Sync,
 {
     /// Create a new reference to the same memory-mapped file
+    ///
+    /// Both arrays see the changes of each other, except with `CopyOnWrite`: there the new array
+    /// gets a copy of the changes so far. The new array of one that was created with `Write` has
+    /// the mode `ReadWrite`.
     pub fn clone_ref(&self) -> CoreResult<Self> {
-        // Create a new MemoryMappedArray with the same parameters
-        // This will properly initialize the mmap views
-        let element_size = mem::size_of::<A>();
-        let data_size = self.size * element_size;
-
-        // Open file based on access mode
-        match self.mode {
-            AccessMode::ReadOnly => {
-                let file = File::open(&self.file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(self.offset as u64)
-                        .len(data_size)
-                        .map(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                Ok(Self {
-                    shape: self.shape.clone(),
-                    file_path: self.file_path.clone(),
-                    mode: self.mode,
-                    offset: self.offset,
-                    size: self.size,
-                    mmap_view: Some(mmap),
-                    mmap_view_mut: None,
-                    is_temp: false,
-                    phantom: PhantomData,
-                })
-            }
-            AccessMode::ReadWrite | AccessMode::CopyOnWrite => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&self.file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(self.offset as u64)
-                        .len(data_size)
-                        .map_mut(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                Ok(Self {
-                    shape: self.shape.clone(),
-                    file_path: self.file_path.clone(),
-                    mode: self.mode,
-                    offset: self.offset,
-                    size: self.size,
-                    mmap_view: None,
-                    mmap_view_mut: Some(mmap),
-                    is_temp: false,
-                    phantom: PhantomData,
-                })
-            }
-            AccessMode::Write => {
-                // For Write mode, we typically shouldn't clone
-                Err(CoreError::InvalidArgument(
-                    ErrorContext::new("Cannot clone a write-only memory-mapped array".to_string())
-                        .with_location(ErrorLocation::new(file!(), line!())),
-                ))
+        let mode = match self.mode {
+            AccessMode::Write => AccessMode::ReadWrite,
+            mode => mode,
+        };
+        let bytes = self.size * mem::size_of::<A>();
+        let align = mem::align_of::<A>();
+        let (mmap_view, mut mmap_view_mut) =
+            map_file(&self.file_path, mode, self.offset, bytes, align)?;
+        if let (AccessMode::CopyOnWrite, Some(new), Some(old)) =
+            (mode, &mut mmap_view_mut, &self.mmap_view_mut)
+        {
+            // Only a page that was changed needs memory of its own.
+            for (new, old) in new.chunks_mut(4096).zip(old.chunks(4096)) {
+                if new != old {
+                    new.copy_from_slice(old);
+                }
             }
         }
+        Ok(Self {
+            shape: self.shape.clone(),
+            file_path: self.file_path.clone(),
+            mode,
+            offset: self.offset,
+            size: self.size,
+            mmap_view,
+            mmap_view_mut,
+            is_temp: false,
+            phantom: PhantomData,
+        })
     }
+
     /// Validate safety preconditions and create a slice from raw parts
     ///
     /// # Safety
@@ -265,21 +285,17 @@ where
         Ok(unsafe { slice::from_raw_parts(ptr, self.size) })
     }
 
-    /// Get the underlying slice of data
+    /// Get the underlying slice of data, in row-major order for more than one dimension
+    ///
+    /// It is empty if there is no valid mapping, which is so after [`Self::reload`] has failed.
     pub fn as_slice(&self) -> &[A] {
-        match (&self.mmap_view, &self.mmap_view_mut) {
-            (Some(view), _) => {
-                let ptr = view.as_ptr() as *const A;
-                // SAFETY: The memory map is valid for the lifetime of self
-                unsafe { slice::from_raw_parts(ptr, self.size) }
-            }
-            (_, Some(view)) => {
-                let ptr = view.as_ptr() as *const A;
-                // SAFETY: The memory map is valid for the lifetime of self
-                unsafe { slice::from_raw_parts(ptr, self.size) }
-            }
-            _ => &[],
-        }
+        let ptr = match (&self.mmap_view, &self.mmap_view_mut) {
+            (Some(view), _) => view.as_ptr(),
+            (_, Some(view)) => view.as_ptr(),
+            _ => return &[],
+        };
+        self.validate_and_create_slice(ptr as *const A)
+            .unwrap_or_default()
     }
 
     /// Open an existing memory-mapped array file
@@ -341,6 +357,16 @@ where
     /// * `mode` - The access mode
     /// * `offset` - The offset in the file where the data should start (in bytes)
     ///
+    /// # Files
+    ///
+    /// `Write` creates a file with a header (the shape and the size of an element) and the data.
+    /// The other modes need a file that exists, with such a header or without one. `ReadWrite`
+    /// writes `data` into it. With `ReadOnly` and `CopyOnWrite` the array has the contents of the
+    /// file; `data` only says which shape it has, and its elements are not used.
+    ///
+    /// `offset` counts from the end of the header. Without `data` it can also be a position in the
+    /// file behind the header, such as [`Self::offset`] of another array.
+    ///
     /// # Returns
     ///
     /// A new `MemoryMappedArray` instance
@@ -354,244 +380,91 @@ where
         S: Data<Elem = A>,
         D: Dimension,
     {
-        let (shape, size) = if let Some(array) = data {
+        if let Some(array) = data {
             validation::check_not_empty(array)?;
-            (array.shape().to_vec(), array.len())
-        } else {
-            // If no data is provided, try to read the file header
-            let (header_, _) = read_header::<A>(file_path)?;
-            (header_.shape, header_.total_elements)
-        };
-
-        // Calculate required file size
+        }
         let element_size = mem::size_of::<A>();
-        let data_size = size * element_size;
-
-        // Create and prepare the file depending on the mode
-        match mode {
-            AccessMode::ReadOnly => {
-                // Open existing file for reading only
-                let file = File::open(file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Get file size to ensure proper mapping
-                let file_metadata = file
-                    .metadata()
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-                let file_size = file_metadata.len() as usize;
-
-                // Ensure the file is large enough
-                if offset + data_size > file_size {
-                    return Err(CoreError::ValidationError(
-                        ErrorContext::new(format!(
-                            "File too small: need {needed} bytes, but file is only {file_size} bytes",
-                            needed = offset + data_size
-                        ))
-                        .with_location(ErrorLocation::new(file!(), line!())),
-                    ));
-                }
-
-                // Create a read-only memory mapping
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(offset as u64)
-                        .len(data_size)
-                        .map(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                Ok(Self {
-                    shape,
-                    file_path: file_path.to_path_buf(),
-                    mode,
-                    offset,
-                    size,
-                    mmap_view: Some(mmap),
-                    mmap_view_mut: None,
-                    is_temp: false,
-                    phantom: PhantomData,
-                })
-            }
-            AccessMode::ReadWrite => {
-                // Open existing file for reading and writing
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Get file metadata to check size
-                let metadata = file
-                    .metadata()
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-                let file_size = metadata.len() as usize;
-
-                // Ensure file has sufficient size before mapping
-                if offset + data_size > file_size {
-                    file.set_len((offset + data_size) as u64)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-                }
-
-                // Create a mutable memory mapping
-                let mut mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(offset as u64)
-                        .len(data_size)
-                        .map_mut(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                // If data is provided, write it to the mapping
-                if let Some(array) = data {
-                    // Convert array data to bytes
-                    let bytes = unsafe {
-                        slice::from_raw_parts(
-                            array.as_ptr() as *const u8,
-                            array.len() * mem::size_of::<A>(),
-                        )
-                    };
-
-                    // Copy the data to the memory mapping
-                    mmap[..].copy_from_slice(bytes);
-                }
-
-                Ok(Self {
-                    shape,
-                    file_path: file_path.to_path_buf(),
-                    mode,
-                    offset,
-                    size,
-                    mmap_view: None,
-                    mmap_view_mut: Some(mmap),
-                    is_temp: false,
-                    phantom: PhantomData,
-                })
-            }
-            AccessMode::Write => {
-                // Create or truncate file for writing
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Create header
-                let header = MemoryMappedHeader {
-                    element_size,
-                    shape: shape.clone(),
-                    total_elements: size,
-                };
-
-                // Serialize header to bytes
-                let cfg = config::standard();
-                let header_bytes = oxicode_serde::encode_to_vec(&header, cfg).map_err(|e| {
-                    CoreError::ValidationError(
-                        ErrorContext::new(format!("Failed to serialize header: {e}"))
-                            .with_location(ErrorLocation::new(file!(), line!())),
-                    )
-                })?;
-
-                // Write header length first (8 bytes)
-                let header_len = header_bytes.len() as u64;
-                file.write_all(&header_len.to_le_bytes())
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Write header to file
-                file.write_all(&header_bytes)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-                // Add padding so the start of the data region is aligned for type A.
-                // This avoids unaligned pointer issues when creating typed slices over the mmap.
-                let align = std::mem::align_of::<A>();
-                let mut padding_size = 0usize;
-                let header_size_unaligned = 8 + header_bytes.len();
-                if align > 1 {
-                    let rem = header_size_unaligned % align;
-                    if rem != 0 {
-                        padding_size = align - rem;
-                        // Write zero padding bytes
-                        let padding = vec![0u8; padding_size];
-                        file.write_all(&padding).map_err(|e| {
-                            CoreError::IoError(ErrorContext::new(format!(
-                                "Failed to write header padding: {e}"
-                            )))
-                        })?;
+        let align = mem::align_of::<A>();
+        let (shape, size, data_offset) = match (data, mode) {
+            (_, AccessMode::Write) => {
+                let (shape, size) = match data {
+                    Some(array) => (array.shape().to_vec(), array.len()),
+                    None => {
+                        let (header, _) = read_header::<A>(file_path)?;
+                        (header.shape, header.total_elements)
                     }
-                }
-                let header_size = header_size_unaligned + padding_size; // 8 bytes for header length + header bytes + padding
-
-                // Calculate total file size (header + padding + data)
-                let total_size = header_size + data_size;
-
-                // Set file length to accommodate header and data
-                file.set_len(total_size as u64)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Create a mutable memory mapping
-                // When we have a header, the actual data starts after the header
-                let data_offset = header_size + offset;
-                let mut mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(data_offset as u64)
-                        .len(data_size)
-                        .map_mut(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
                 };
-
-                // If data is provided, write it to the mapping
-                if let Some(array) = data {
-                    // Convert array data to bytes
-                    let bytes = unsafe {
-                        slice::from_raw_parts(
-                            array.as_ptr() as *const u8,
-                            array.len() * mem::size_of::<A>(),
-                        )
-                    };
-
-                    // Copy the data to the memory mapping
-                    mmap[..].copy_from_slice(bytes);
-                }
-
-                Ok(Self {
-                    shape,
-                    file_path: file_path.to_path_buf(),
-                    mode,
-                    offset: data_offset, // Store the actual data offset, not the requested offset
-                    size,
-                    mmap_view: None,
-                    mmap_view_mut: Some(mmap),
-                    is_temp: false,
-                    phantom: PhantomData,
-                })
+                let header_size = write_header::<A>(file_path, &shape, size, offset)?;
+                (shape, size, header_size + offset)
             }
-            AccessMode::CopyOnWrite => {
-                // Open existing file for reading
-                let file = File::open(file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Create a copy-on-write memory mapping
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(offset as u64)
-                        .len(data_size)
-                        .map_copy(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
+            (Some(array), _) => {
+                let (header, header_size) = read_header::<A>(file_path)?;
+                let same_shape = header.shape == array.shape();
+                let header_size = if header_size == 0 || same_shape {
+                    header_size
+                } else if mode == AccessMode::ReadWrite {
+                    // The old header would describe the new data wrongly.
+                    write_header::<A>(file_path, array.shape(), array.len(), offset)?
+                } else if header.total_elements == array.len() {
+                    header_size
+                } else {
+                    return Err(invalid(format!(
+                        "The file holds an array of the shape {:?}, but the shape {:?} is asked for",
+                        header.shape,
+                        array.shape()
+                    )));
                 };
+                (array.shape().to_vec(), array.len(), header_size + offset)
+            }
+            (None, _) => {
+                let (header, header_size) = read_header::<A>(file_path)?;
+                let start = if offset < header_size {
+                    header_size + offset
+                } else {
+                    offset
+                };
+                let mut shape = header.shape;
+                let mut size = header.total_elements;
+                if header_size == 0 {
+                    // Without a header the array is what follows the offset.
+                    let bytes = std::fs::metadata(file_path).map_err(io_error)?.len() as usize;
+                    size = bytes.saturating_sub(start) / element_size.max(1);
+                    shape = vec![size];
+                }
+                (shape, size, start)
+            }
+        };
+        let bytes = size
+            .checked_mul(element_size)
+            .ok_or_else(|| invalid("The size of the array overflows".to_string()))?;
 
-                Ok(Self {
-                    shape,
-                    file_path: file_path.to_path_buf(),
-                    mode,
-                    offset,
-                    size,
-                    mmap_view: None,
-                    mmap_view_mut: Some(mmap),
-                    is_temp: false,
-                    phantom: PhantomData,
-                })
+        if mode == AccessMode::ReadWrite {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(file_path)
+                .map_err(io_error)?;
+            let needed = (data_offset + bytes) as u64;
+            if data.is_some() && file.metadata().map_err(io_error)?.len() < needed {
+                file.set_len(needed).map_err(io_error)?;
             }
         }
+        let (mmap_view, mmap_view_mut) = map_file(file_path, mode, data_offset, bytes, align)?;
+        let mut result = Self {
+            shape,
+            file_path: file_path.to_path_buf(),
+            mode,
+            offset: data_offset,
+            size,
+            mmap_view,
+            mmap_view_mut,
+            is_temp: false,
+            phantom: PhantomData,
+        };
+        if let (Some(array), AccessMode::Write | AccessMode::ReadWrite) = (data, mode) {
+            result.as_array_mut::<D>()?.assign(array);
+        }
+        Ok(result)
     }
 
     /// Create a new memory-mapped array with a temporary file
@@ -623,16 +496,21 @@ where
             .persist(&file_path)
             .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
 
-        // For ReadOnly mode, we need to pre-write the data to the temp file
-        // before creating a read-only mapping, since the file starts empty.
-        // Use ReadWrite mode to write data, then re-open as ReadOnly.
-        let effective_mode = match mode {
-            AccessMode::ReadOnly => AccessMode::ReadWrite,
+        // The file is empty: the data have to be written before they can be mapped for reading.
+        let writing = match mode {
+            AccessMode::ReadOnly | AccessMode::CopyOnWrite => AccessMode::ReadWrite,
             other => other,
         };
 
-        let mut result = Self::new(Some(data), &file_path, effective_mode, offset)?;
+        let mut result = Self::new(Some(data), &file_path, writing, offset).inspect_err(|_| {
+            let _ = std::fs::remove_file(&file_path);
+        })?;
         result.is_temp = true;
+        if writing != mode {
+            result.flush()?;
+            result.mode = mode;
+            result.reload()?;
+        }
 
         Ok(result)
     }
@@ -868,70 +746,15 @@ where
     ///
     /// `Ok(())` if the reload succeeded, or an error
     pub fn reload(&mut self) -> Result<(), CoreError> {
-        // First, flush any pending changes
-        let _ = self.flush();
+        self.flush()?;
 
-        // Reopen the file with the original mode
-        let file_path = self.file_path.clone();
-        let mode = self.mode;
-        let offset = self.offset;
-
-        // Clear existing memory maps
+        // The old mapping has to go first; some systems do not allow a second one.
         self.mmap_view = None;
         self.mmap_view_mut = None;
-
-        // Create the appropriate memory mapping based on the mode
-        match mode {
-            AccessMode::ReadOnly => {
-                // Open existing file for reading only
-                let file = File::open(&file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Create a read-only memory mapping
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(offset as u64)
-                        .map(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                self.mmap_view = Some(mmap);
-            }
-            AccessMode::ReadWrite | AccessMode::Write => {
-                // Open existing file for reading and writing
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Create a mutable memory mapping
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(offset as u64)
-                        .map_mut(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                self.mmap_view_mut = Some(mmap);
-            }
-            AccessMode::CopyOnWrite => {
-                // Open existing file for reading only (copy-on-write doesn't modify the file)
-                let file = File::open(&file_path)
-                    .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-                // Create a copy-on-write memory mapping
-                let mmap = unsafe {
-                    MmapOptions::new()
-                        .offset(offset as u64)
-                        .map_copy(&file)
-                        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?
-                };
-
-                self.mmap_view_mut = Some(mmap);
-            }
-        }
-
+        let bytes = self.size * mem::size_of::<A>();
+        let align = mem::align_of::<A>();
+        (self.mmap_view, self.mmap_view_mut) =
+            map_file(&self.file_path, self.mode, self.offset, bytes, align)?;
         Ok(())
     }
 
@@ -1011,148 +834,93 @@ where
     }
 }
 
-/// Helper function to read the header from a file
-#[allow(dead_code)]
+/// Write a new file with a header and room for `size` elements `offset` bytes behind it. Returns the
+/// size of the header with the padding that aligns what follows.
+fn write_header<A>(
+    file_path: &Path,
+    shape: &[usize],
+    size: usize,
+    offset: usize,
+) -> Result<usize, CoreError> {
+    let align = mem::align_of::<A>();
+    if offset % align != 0 {
+        return Err(invalid(format!(
+            "The offset {offset} is not a multiple of the alignment {align} of the elements"
+        )));
+    }
+    let header = MemoryMappedHeader {
+        element_size: mem::size_of::<A>(),
+        shape: shape.to_vec(),
+        total_elements: size,
+    };
+    let encoded = oxicode_serde::encode_to_vec(&header, config::standard())
+        .map_err(|e| invalid(format!("Failed to serialize header: {e}")))?;
+    let mut bytes = (encoded.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&encoded);
+    bytes.resize(bytes.len().next_multiple_of(align), 0);
+    let total = size
+        .checked_mul(mem::size_of::<A>())
+        .and_then(|data| data.checked_add(bytes.len() + offset))
+        .ok_or_else(|| invalid("The size of the array overflows".to_string()))?;
+
+    let mut file = File::create(file_path).map_err(io_error)?;
+    file.write_all(&bytes).map_err(io_error)?;
+    file.set_len(total as u64).map_err(io_error)?;
+    Ok(bytes.len())
+}
+
+/// The header of a file and its size with the padding. A file that does not begin with a valid
+/// header is taken as plain elements: one axis, and the size 0 of the header.
 fn read_header<A: Clone + Copy + 'static + Send + Sync>(
     file_path: &Path,
 ) -> Result<(MemoryMappedHeader, usize), CoreError> {
-    // Open the file
-    let mut file =
-        File::open(file_path).map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-
-    // Try to read the file as a proper memory-mapped file with header
-    // First, check if the file is large enough to contain a header
-    let file_metadata = file
-        .metadata()
-        .map_err(|e| CoreError::IoError(ErrorContext::new(e.to_string())))?;
-    let file_size = file_metadata.len() as usize;
-
-    if file_size < 8 {
-        // File is too small to have a proper header, treat as raw data
-        let element_size = std::mem::size_of::<A>();
-        let total_elements = file_size / element_size;
-
-        let header = MemoryMappedHeader {
+    let mut file = File::open(file_path).map_err(io_error)?;
+    let file_size = file.metadata().map_err(io_error)?.len() as usize;
+    if let Some(found) = parse_header::<A>(&mut file, file_size) {
+        return Ok(found);
+    }
+    let element_size = mem::size_of::<A>();
+    let total_elements = file_size / element_size.max(1);
+    Ok((
+        MemoryMappedHeader {
             element_size,
             shape: vec![total_elements],
             total_elements,
-        };
+        },
+        0,
+    ))
+}
 
-        return Ok((header, 0)); // No header offset for raw files
+fn parse_header<A>(file: &mut File, file_size: usize) -> Option<(MemoryMappedHeader, usize)> {
+    let mut length = [0u8; 8];
+    file.read_exact(&mut length).ok()?;
+    let length = usize::try_from(u64::from_le_bytes(length)).ok()?;
+    if length > file_size || length > 1024 * 1024 {
+        return None;
+    }
+    let mut encoded = vec![0u8; length];
+    file.read_exact(&mut encoded).ok()?;
+    let (header, used) = oxicode_serde::decode_owned_from_slice::<MemoryMappedHeader, _>(
+        &encoded,
+        config::standard(),
+    )
+    .ok()?;
+    let element_size = mem::size_of::<A>();
+    let elements = header
+        .shape
+        .iter()
+        .try_fold(1_usize, |product, &axis| product.checked_mul(axis))?;
+    if used != length || header.element_size != element_size || header.total_elements != elements {
+        return None;
     }
 
-    // Try to read as a proper memory-mapped file with header
-    // Read header length (first 8 bytes)
-    let mut header_len_bytes = [0u8; 8];
-    if file.read_exact(&mut header_len_bytes).is_err() {
-        // Failed to read header length, treat as raw data
-        let element_size = std::mem::size_of::<A>();
-        let total_elements = file_size / element_size;
-
-        let header = MemoryMappedHeader {
-            element_size,
-            shape: vec![total_elements],
-            total_elements,
-        };
-
-        return Ok((header, 0)); // No header offset for raw files
+    // Files of old versions have no padding.
+    let mut size = 8 + length;
+    let mut padding = vec![0u8; size.next_multiple_of(mem::align_of::<A>()) - size];
+    if file.read_exact(&mut padding).is_ok() && padding.iter().all(|&b| b == 0) {
+        size += padding.len();
     }
-
-    let header_len = u64::from_ne_bytes(header_len_bytes) as usize;
-
-    // Sanity check: header length should be reasonable
-    if header_len > file_size || header_len > 1024 * 1024 {
-        // Header length is unreasonable, treat as raw data
-        let element_size = std::mem::size_of::<A>();
-        let total_elements = file_size / element_size;
-
-        let header = MemoryMappedHeader {
-            element_size,
-            shape: vec![total_elements],
-            total_elements,
-        };
-
-        return Ok((header, 0)); // No header offset for raw files
-    }
-
-    // Read header data
-    let mut header_bytes = vec![0u8; header_len];
-    if file.read_exact(&mut header_bytes).is_err() {
-        // Failed to read header, treat as raw data
-        let element_size = std::mem::size_of::<A>();
-        let total_elements = file_size / element_size;
-
-        let header = MemoryMappedHeader {
-            element_size,
-            shape: vec![total_elements],
-            total_elements,
-        };
-
-        return Ok((header, 0)); // No header offset for raw files
-    }
-
-    // Try to deserialize header
-    let cfg = config::standard();
-    match oxicode_serde::decode_owned_from_slice::<MemoryMappedHeader, _>(&header_bytes, cfg) {
-        Ok((header, _len)) => {
-            let element_size_expected = std::mem::size_of::<A>();
-            if header.element_size == element_size_expected {
-                // Compute aligned header size (including potential padding) for newer files.
-                let base_header_size = 8 + header_len; // length prefix + header bytes
-                let align = std::mem::align_of::<A>();
-                let padding = if align > 1 {
-                    (align - (base_header_size % align)) % align
-                } else {
-                    0
-                };
-                let mut aligned_header_size = base_header_size;
-                if padding > 0 && base_header_size + padding <= file_size {
-                    // Peek padding bytes (should be zeros). We are currently positioned right after the header.
-                    let mut padding_buf = vec![0u8; padding];
-                    // Attempt to read padding; if it fails, revert to unaligned header size.
-                    match file.read_exact(&mut padding_buf) {
-                        Ok(_) => {
-                            // Optional: validate all zeros; if not zeros, treat as legacy file without padding.
-                            if padding_buf.iter().all(|b| *b == 0) {
-                                aligned_header_size += padding;
-                            } else {
-                                // Non-zero padding -> legacy; reset file cursor backwards so data reads correctly.
-                                // Seek back to start of data (cannot easily without Seek here; treat as legacy by ignoring consumption)
-                                // We consumed bytes; that's acceptable because caller will start data mapping after aligned_header_size
-                                // but since we won't add padding, adjust size back.
-                                aligned_header_size = base_header_size; // do not include padding
-                            }
-                        }
-                        Err(_) => {
-                            aligned_header_size = base_header_size; // legacy file
-                        }
-                    }
-                }
-                Ok((header, aligned_header_size))
-            } else {
-                // Element size mismatch -> treat as raw data (legacy raw file)
-                let element_size = element_size_expected;
-                let total_elements = file_size / element_size;
-                let fallback_header = MemoryMappedHeader {
-                    element_size,
-                    shape: vec![total_elements],
-                    total_elements,
-                };
-                Ok((fallback_header, 0))
-            }
-        }
-        Err(_) => {
-            // Failed to deserialize header, treat as raw data
-            let element_size = std::mem::size_of::<A>();
-            let total_elements = file_size / element_size;
-            let header = MemoryMappedHeader {
-                element_size,
-                shape: vec![total_elements],
-                total_elements,
-            };
-            Ok((header, 0))
-        }
-    }
+    Some((header, size))
 }
 
 /// Create a memory-mapped array from an existing file
@@ -1191,7 +959,7 @@ where
         ));
     }
 
-    // Calculate the effective offset (header size + user offset)
+    // `new` takes a position in the file if it has no data.
     let effective_offset = header_size + offset;
 
     // Create the array with the header info and effective offset
@@ -1203,7 +971,10 @@ where
     )
 }
 
-/// Create a new memory-mapped array file
+/// Create a new memory-mapped array file, or map one that exists
+///
+/// With the modes `ReadOnly` and `CopyOnWrite` the file must exist and the result has its contents,
+/// not those of `data`; see [`MemoryMappedArray::new`].
 ///
 /// # Arguments
 ///
