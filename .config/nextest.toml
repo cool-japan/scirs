@@ -134,10 +134,3 @@ filter = 'binary(compile_fail_tests) | binary(compile_fail_doc)'
 slow-timeout = { period = "600s", terminate-after = 3 }
 threads-required = 4
 test-group = 'trybuild'
-
-[[profile.default.overrides]]
-# 4D hypercube Voronoi tests (Bowyer-Watson 16-point triangulation) are slow;
-# ignored by default — run with --run-ignored. Give them extra time when invoked.
-filter = 'test(test_4d_hypercube)'
-slow-timeout = { period = "300s", terminate-after = 2 }
-threads-required = 1
