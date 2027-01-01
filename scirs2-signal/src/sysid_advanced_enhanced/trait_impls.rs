@@ -33,7 +33,7 @@ impl Default for RealTimeConfig {
             max_latency_ms: 10.0,
             adaptation_rate: 0.01,
             forgetting_factor: 0.99,
-            change_detection_threshold: 0.05,
+            change_detection_threshold: 1e-4,
         }
     }
 }
@@ -42,13 +42,13 @@ impl Default for AdvancedEnhancedSysIdConfig {
     fn default() -> Self {
         Self {
             methods: vec![
-                AdvancedAdvancedMethod::DeepNeuralNetwork,
                 AdvancedAdvancedMethod::BayesianIdentification,
                 AdvancedAdvancedMethod::GaussianProcess,
+                AdvancedAdvancedMethod::SINDY,
             ],
             neural_config: NeuralNetworkConfig {
-                enable_neural_models: true,
-                architecture_search: true,
+                enable_neural_models: false,
+                architecture_search: false,
                 regularization_strength: 0.01,
                 dropout_rate: 0.1,
                 batch_normalization: true,
@@ -59,7 +59,7 @@ impl Default for AdvancedEnhancedSysIdConfig {
                 max_latency_ms: 10.0,
                 adaptation_rate: 0.01,
                 forgetting_factor: 0.99,
-                change_detection_threshold: 0.05,
+                change_detection_threshold: 1e-4,
             },
             uncertainty_config: UncertaintyConfig {
                 enable_uncertainty: true,
@@ -111,13 +111,7 @@ impl Default for EnsembleConfig {
 
 impl Default for RealTimeTracker {
     fn default() -> Self {
-        Self {
-            current_parameters: Array1::zeros(1),
-            parameter_covariance: Array2::eye(1),
-            learning_rates: Array1::ones(1) * 0.01,
-            change_detection: ChangeDetectionStats::default(),
-            tracking_performance: TrackingPerformance::default(),
-        }
+        Self::with_parameters(1)
     }
 }
 
@@ -152,9 +146,9 @@ impl Default for TrackingPerformance {
     fn default() -> Self {
         Self {
             tracking_error: 0.0,
-            adaptation_speed: 1.0,
-            stability_margin: 0.5,
-            robustness_score: 0.8,
+            adaptation_speed: f64::NAN,
+            stability_margin: 1.0,
+            robustness_score: f64::NAN,
         }
     }
 }

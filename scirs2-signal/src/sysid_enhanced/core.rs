@@ -140,17 +140,18 @@ pub fn enhanced_system_identification(
 /// Output that belongs to the input 0, from an ARX model with a constant term
 ///
 /// Subtracting the means instead would leave an error of the order `1 / n` in the model.
-fn output_level(u: &[f64], y: &[f64], max_order: usize) -> f64 {
+pub(crate) fn output_level(u: &[f64], y: &[f64], max_order: usize) -> f64 {
     let order = max_order.min(y.len() / 10).max(1);
-    let mut columns: Vec<Vec<f64>> = Vec::new();
+    // With too high orders, columns depend on each other, and the last ones are dropped. Without the constant,
+    // a pole at 1 would take its place.
+    let mut columns = vec![vec![1.0; y.len() - order]];
     columns.extend((1..=order).map(|k| delayed(y, k, -1.0)[order..].to_vec()));
     columns.extend((0..=order).map(|k| delayed(u, k, 1.0)[order..].to_vec()));
-    columns.push(vec![1.0; y.len() - order]);
     let (theta, _) = least_squares(&columns, &y[order..]);
-    let gain = 1.0 + theta[..order].iter().sum::<f64>();
-    let size = 1.0 + theta[..order].iter().map(|a| a.abs()).sum::<f64>();
+    let gain = 1.0 + theta[1..=order].iter().sum::<f64>();
+    let size = 1.0 + theta[1..=order].iter().map(|a| a.abs()).sum::<f64>();
     let largest = y.iter().fold(0.0, |m: f64, y| m.max(y.abs()));
-    let level = theta[2 * order + 1] / gain;
+    let level = theta[0] / gain;
     // An integrating system has no such level, and rounding errors are none
     if gain.abs() > 1e-6 * size && level.abs() > 1e-9 * largest && level.abs() < 1e3 * largest {
         level
@@ -475,7 +476,7 @@ pub fn enhanced_order_selection(
 /// Orders `(na, nb, nk)` of an ARX model
 ///
 /// The sums of squares come from one matrix of scalar products by elimination, column after column.
-fn select_arx_orders(u: &[f64], y: &[f64], max_order: usize) -> (usize, usize, usize) {
+pub(crate) fn select_arx_orders(u: &[f64], y: &[f64], max_order: usize) -> (usize, usize, usize) {
     const DELAYS: usize = 3;
     let n = y.len();
     let order = max_order.min(n.saturating_sub(DELAYS + 2) / 3).max(1);
@@ -698,7 +699,7 @@ fn identify(
     ))
 }
 
-fn parameter_estimate(values: Vec<f64>, covariance: Array2<f64>) -> ParameterEstimate {
+pub(crate) fn parameter_estimate(values: Vec<f64>, covariance: Array2<f64>) -> ParameterEstimate {
     let std_errors = covariance.diag().mapv(|v| v.max(0.0).sqrt());
     let intervals = values.iter().zip(&std_errors);
     ParameterEstimate {
@@ -1075,7 +1076,7 @@ fn polynomials(model: &SystemModel) -> Option<Polynomials> {
 }
 
 /// Predictions of the output one step ahead, from rest
-fn predictions(
+pub(crate) fn predictions(
     model: &SystemModel,
     input: &Array1<f64>,
     output: &Array1<f64>,
@@ -1090,7 +1091,7 @@ fn predictions(
 }
 
 /// Output of a model that is at rest before the first sample, without disturbance
-pub(super) fn simulate_model(
+pub(crate) fn simulate_model(
     model: &SystemModel,
     input: &Array1<f64>,
 ) -> SignalResult<Array1<f64>> {
@@ -1240,7 +1241,7 @@ fn apply_nonlinear_function(input: f64, func: &NonlinearFunction) -> SignalResul
 }
 
 /// Count the number of free parameters in a model
-pub(super) fn count_model_params(model: &SystemModel) -> usize {
+pub(crate) fn count_model_params(model: &SystemModel) -> usize {
     match model {
         SystemModel::ARX { a, b, .. } => a.len() - 1 + b.len(),
         SystemModel::ARMAX { a, b, c, .. } => a.len() - 1 + b.len() + c.len() - 1,

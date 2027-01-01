@@ -86,45 +86,47 @@ pub struct NeuralFusionStrategy {
 }
 pub(super) struct PerformanceMonitor {
     method_times: HashMap<AdvancedAdvancedMethod, f64>,
-    memory_usage: f64,
 }
 impl PerformanceMonitor {
     pub(super) fn new() -> Self {
         Self {
             method_times: HashMap::new(),
-            memory_usage: 0.0,
         }
     }
     pub(super) fn record_method_time(&mut self, method: AdvancedAdvancedMethod, time_ms: f64) {
         self.method_times.insert(method, time_ms);
     }
-    pub(super) fn finalize(self, total_time: f64, simd_enabled: bool) -> PerformanceMetrics {
-        let simd_factor = if simd_enabled { 2.5 } else { 1.0 };
+    pub(super) fn finalize(
+        self,
+        total_time: f64,
+        validation_time: f64,
+        condition_number: f64,
+    ) -> PerformanceMetrics {
         PerformanceMetrics {
             computational_metrics: ComputationalMetrics {
                 total_time_ms: total_time,
-                parameter_estimation_time: total_time * 0.7,
-                model_validation_time: total_time * 0.3,
-                simd_acceleration_factor: simd_factor,
-                parallel_efficiency: 0.85,
+                parameter_estimation_time: self.method_times.values().sum(),
+                model_validation_time: validation_time,
+                simd_acceleration_factor: 1.0,
+                parallel_efficiency: 1.0,
             },
             memory_metrics: MemoryMetrics {
-                peak_memory_mb: self.memory_usage,
-                working_set_mb: self.memory_usage * 0.8,
-                cache_efficiency: 0.75,
-                memory_bandwidth_utilization: 0.6,
+                peak_memory_mb: f64::NAN,
+                working_set_mb: f64::NAN,
+                cache_efficiency: f64::NAN,
+                memory_bandwidth_utilization: f64::NAN,
             },
             algorithmic_efficiency: AlgorithmicEfficiency {
-                convergence_rate: 0.95,
-                numerical_stability: 0.98,
-                condition_number: 15.0,
-                optimization_efficiency: 0.88,
+                convergence_rate: f64::NAN,
+                numerical_stability: f64::NAN,
+                condition_number,
+                optimization_efficiency: f64::NAN,
             },
             scalability_metrics: ScalabilityMetrics {
-                time_complexity_estimate: 2.2,
-                memory_complexity_estimate: 1.5,
-                parallel_scaling_factor: 0.8,
-                data_size_handling: 0.9,
+                time_complexity_estimate: f64::NAN,
+                memory_complexity_estimate: f64::NAN,
+                parallel_scaling_factor: f64::NAN,
+                data_size_handling: f64::NAN,
             },
         }
     }
@@ -335,6 +337,11 @@ pub struct ParameterUpdate {
     pub change_detected: bool,
 }
 /// Real-time parameter tracking
+/// Recursive least squares for `y(t) = -a1 y(t-1) - ... + b0 u(t) + b1 u(t-1) + ... + e(t)`
+///
+/// `current_parameters` holds `a1, ..., a_na, b0, ..., b_(nb-1)` with `na = n / 2` and `nb = n - na`. The fields
+/// `learning_rates` and `parameter_covariance` are the last gain and the covariance divided by the variance of
+/// the noise, `tracking_performance.tracking_error` is the standard deviation of the noise.
 #[derive(Debug, Clone)]
 pub struct RealTimeTracker {
     /// Current parameter estimates
@@ -347,51 +354,132 @@ pub struct RealTimeTracker {
     pub change_detection: ChangeDetectionStats,
     /// Tracking performance
     pub tracking_performance: TrackingPerformance,
+    /// Past outputs, latest first
+    pub outputs: Vec<f64>,
+    /// Inputs, latest first
+    pub inputs: Vec<f64>,
+    /// Number of samples so far
+    pub updates: usize,
 }
 impl RealTimeTracker {
+    /// Model with `count` parameters that are 0 and uncertain
+    pub(super) fn with_parameters(count: usize) -> Self {
+        Self {
+            current_parameters: Array1::zeros(count),
+            parameter_covariance: Array2::eye(count) * 1e4,
+            learning_rates: Array1::zeros(count),
+            change_detection: ChangeDetectionStats {
+                change_magnitude: Array1::zeros(count),
+                ..ChangeDetectionStats::default()
+            },
+            tracking_performance: TrackingPerformance::default(),
+            outputs: vec![0.0; count / 2],
+            inputs: vec![0.0; count - count / 2],
+            updates: 0,
+        }
+    }
+
     pub(super) fn update_with_new_data(
         &mut self,
         input: f64,
         output: f64,
         config: &RealTimeConfig,
     ) -> SignalResult<ParameterUpdate> {
-        let prediction_error = output - self.predict_output(input)?;
-        let parameter_change = self.learning_rates.mapv(|lr| lr * prediction_error);
-        self.current_parameters = &self.current_parameters + &parameter_change;
-        self.update_covariance_matrix(config.forgetting_factor)?;
+        let count = self.current_parameters.len();
+        let (na, nb) = (count / 2, count - count / 2);
+        if count == 0 || self.parameter_covariance.dim() != (count, count) {
+            return Err(SignalError::DimensionMismatch(
+                "The covariance does not belong to the parameters".to_string(),
+            ));
+        }
+        let forgetting = config.forgetting_factor;
+        if !(input.is_finite() && output.is_finite() && forgetting > 0.0 && forgetting <= 1.0) {
+            return Err(SignalError::ValueError(
+                "The samples must be finite and the forgetting factor between 0 and 1".to_string(),
+            ));
+        }
+        // The number of parameters is public and may have changed
+        self.outputs.resize(na, 0.0);
+        self.inputs.resize(nb, 0.0);
+        self.inputs.rotate_right(1);
+        self.inputs[0] = input;
+        let phi: Array1<f64> = self
+            .outputs
+            .iter()
+            .map(|y| -y)
+            .chain(self.inputs.iter().copied())
+            .collect();
+        let error = output - self.current_parameters.dot(&phi);
+        let noise = self.tracking_performance.tracking_error.powi(2);
+        let mut detected = false;
+        let direction = self.parameter_covariance.dot(&phi);
+        let spread = phi.dot(&direction);
+        // The level of the noise is known after some errors
+        if self.updates > 4 * count + 20 {
+            let ratio = error * error / (noise * (1.0 + spread)).max(f64::MIN_POSITIVE);
+            let chance = statrs::function::erf::erfc((0.5 * ratio).sqrt());
+            self.change_detection.change_probability = 1.0 - chance;
+            detected = chance < config.change_detection_threshold
+                && error.abs() > 1e-9 * output.abs().max(1.0);
+        }
+        if detected {
+            self.change_detection.change_locations.push(self.updates);
+            self.change_detection.detection_delay = 0.0;
+            self.parameter_covariance *= 100.0;
+        }
+        let direction = self.parameter_covariance.dot(&phi);
+        let spread = phi.dot(&direction);
+        let gain = &direction / (forgetting + spread);
+        let parameter_change = gain.mapv(|g| g * error);
+        for i in 0..count {
+            for j in 0..count {
+                self.parameter_covariance[[i, j]] -= gain[i] * direction[j];
+            }
+        }
+        self.parameter_covariance /= forgetting;
+        // Without excitation the covariance would grow for ever
+        let largest = self
+            .parameter_covariance
+            .diag()
+            .iter()
+            .fold(0.0, |m: f64, v| m.max(*v));
+        if largest > 1e8 {
+            self.parameter_covariance *= 1e8 / largest;
+        }
+        self.current_parameters += &parameter_change;
+        if detected {
+            self.change_detection.change_magnitude = parameter_change.clone();
+        }
+        self.learning_rates = gain;
+        self.updates += 1;
+        // Large errors after a change say little about the noise
+        let scaled = error * error / (1.0 + spread);
+        let limited = if detected {
+            scaled.min(9.0 * noise)
+        } else {
+            scaled
+        };
+        let weight = (1.0 - forgetting).max(1.0 / self.updates as f64).min(0.1);
+        let noise = noise + weight * (limited - noise);
+        self.tracking_performance.tracking_error = noise.sqrt();
+        if na > 0 {
+            self.outputs.rotate_right(1);
+            self.outputs[0] = output;
+        }
+        let a: Vec<f64> = std::iter::once(1.0)
+            .chain(self.current_parameters.iter().take(na).copied())
+            .collect();
+        let largest = crate::poly::roots(&a)?
+            .iter()
+            .fold(0.0, |m: f64, r| m.max(r.norm()));
+        self.tracking_performance.stability_margin = (1.0 - largest).max(0.0);
         Ok(ParameterUpdate {
             new_parameters: self.current_parameters.clone(),
             parameter_change,
-            confidence: 0.9,
-            change_detected: false,
+            // Share of the new sample that was known before
+            confidence: 1.0 / (1.0 + spread),
+            change_detected: detected,
         })
-    }
-    fn predict_output(&self, input: f64) -> SignalResult<f64> {
-        Ok(self.current_parameters[0] * input)
-    }
-    fn update_covariance_matrix(&mut self, forgetting_factor: f64) -> SignalResult<()> {
-        self.parameter_covariance *= forgetting_factor;
-        Ok(())
-    }
-    pub(super) fn detect_change(
-        &mut self,
-        update: &ParameterUpdate,
-        threshold: f64,
-    ) -> SignalResult<bool> {
-        let change_magnitude = update.parameter_change.mapv(|x| x.abs()).sum();
-        let change_detected = change_magnitude > threshold;
-        self.change_detection.change_probability = change_magnitude / threshold;
-        Ok(change_detected)
-    }
-    pub(super) fn handle_system_change(
-        &mut self,
-        _self_update: &ParameterUpdate,
-        _config: &RealTimeConfig,
-    ) -> SignalResult<()> {
-        self.learning_rates *= 2.0;
-        let n = self.parameter_covariance.nrows();
-        self.parameter_covariance = Array2::eye(n) * 10.0;
-        Ok(())
     }
 }
 /// Noise characterization and mitigation strategies
