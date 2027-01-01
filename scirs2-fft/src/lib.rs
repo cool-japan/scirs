@@ -251,6 +251,7 @@ pub use large_fft::{LargeFft, LargeFftConfig, LargeFftMethod, LargeFftNd, LargeF
 
 // FFT module structure
 pub mod dct;
+mod dft_power;
 pub mod dst;
 pub mod fft;
 pub mod fht;

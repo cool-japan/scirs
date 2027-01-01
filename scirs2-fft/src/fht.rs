@@ -320,7 +320,8 @@ mod tests {
     /// Values of `scipy.fft.fht` and `scipy.fft.fhtoffset`
     #[test]
     fn values_of_scipy() {
-        let cases: [(usize, f64, f64, f64, f64, &[f64], f64); 4] = [
+        type Case = (usize, f64, f64, f64, f64, &'static [f64], f64);
+        let cases: [Case; 4] = [
             (
                 8,
                 0.1,

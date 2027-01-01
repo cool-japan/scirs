@@ -115,22 +115,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Calculate energy of the transform
         let energy = frft_result.iter().map(|c| c.norm_sqr()).sum::<f64>();
 
-        println!("    Order = {order:.2} (α = {order:.2}π): Energy = {energy:.2e}");
+        println!(
+            "    Order = {order:.2} (angle {:.3}π): Energy = {energy:.2e}",
+            order / 2.0
+        );
 
         // For order = 0.5, the FrFT is halfway between time and frequency domain
         if (order - 0.5).abs() < 1e-6 {
             println!("      (Order 0.5 represents the signal in the time-frequency domain)");
         }
 
-        // For order = 1.0, the FrFT should be equivalent to the FFT
+        // For order = 1.0, the FrFT is the FFT divided by √n
         if (order - 1.0).abs() < 1e-6 {
             // Check equivalence with regular FFT
             let max_diff = frft_result
                 .iter()
                 .zip(fft_result.iter())
-                .map(|(a, b)| (a - b).norm())
+                .map(|(a, b)| (a - b / (chirp.len() as f64).sqrt()).norm())
                 .fold(0.0, f64::max);
-            println!("      Max difference from regular FFT: {max_diff:.2e}");
+            println!("      Max difference from regular FFT / √n: {max_diff:.2e}");
         }
     }
 

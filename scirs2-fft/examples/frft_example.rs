@@ -48,7 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let temp = frft_complex(&signal_complex, alpha2, None)?;
     let result2 = frft_complex(&temp, alpha1, None)?;
 
-    // Compare energies (they should be similar)
+    // Both keep the energy. The values themselves agree for signals that are zero at
+    // the ends, and with `frft_dft` for all.
     let energy1: f64 = result1.iter().map(|c| c.norm_sqr()).sum();
     let energy2: f64 = result2.iter().map(|c| c.norm_sqr()).sum();
     println!("Energy from direct computation: {energy1:.6}");
@@ -75,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // α = 2 should be time reversal
     let reversal_result = frft(&signal, 2.0, None)?;
     let reversal_match = signal.iter().enumerate().all(|(i, &s)| {
-        let rev_idx = n - 1 - i;
+        let rev_idx = (n - i) % n;
         (s - reversal_result[rev_idx].re).abs() < 1e-10
     });
     println!(

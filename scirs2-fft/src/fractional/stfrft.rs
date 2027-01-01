@@ -2,23 +2,17 @@
 //!
 //! # Discrete Fractional Fourier Transform (DFrFT)
 //!
-//! The DFrFT of order α is defined as the α-th power of the DFT matrix.
-//! Using the Grünbaum tridiagonal commuting matrix approach, the DFT eigenvectors
-//! are approximated by the real symmetric tridiagonal matrix:
+//! The DFrFT of order α is the α-th power of the DFT matrix divided by √n. The
+//! eigenvectors are those of a real symmetric matrix that commutes with the DFT:
 //!
 //! ```text
 //! T[j,j]   = 2 cos(2πj/N)
-//! T[j,j±1] = 1
+//! T[j,j±1] = 1            (also in the corners)
 //! ```
 //!
-//! This commutes with the DFT matrix, so its eigenvectors are the discrete
-//! Hermite-Gauss functions. The DFrFT is then:
-//!
-//! ```text
-//! DFrFT(α)[x] = V * diag(λ_k^α) * V^H * x
-//! ```
-//!
-//! where V are the eigenvectors and λ_k ∈ {1, −i, −1, i} are the DFT eigenvalues.
+//! Sorted by decreasing eigenvalue of T they have 0, 1, 2, ... sign changes, like the
+//! Hermite functions, and the eigenvalues `(−i)^k` of the DFT. For even N the number
+//! N − 1 is left out and N taken instead. Powers add up, and keep the energy.
 //!
 //! # Short-Time FrFT (STFRFT)
 //!
@@ -28,9 +22,9 @@
 use std::f64::consts::PI;
 
 use scirs2_core::ndarray::Array2;
-use scirs2_core::numeric::matrix_functions::symmetric_eigen;
 use scirs2_core::numeric::Complex64;
 
+use crate::dft_power;
 use crate::error::{FFTError, FFTResult};
 
 // ── Window type ───────────────────────────────────────────────────────────────
@@ -54,6 +48,9 @@ pub enum WindowType {
 impl WindowType {
     /// Evaluate the window at all sample positions for a window of `size` samples.
     pub fn samples(&self, size: usize) -> Vec<f64> {
+        if size == 1 {
+            return vec![1.0];
+        }
         let l = size as f64;
         match self {
             WindowType::Gaussian => {
@@ -90,8 +87,7 @@ impl WindowType {
 pub struct StfrftConfig {
     /// Fractional order α ∈ [0, 4]. α=0: identity, α=1: FFT, α=2: time-reversal.
     pub alpha: f64,
-    /// Length of each analysis window in samples. Must be a power of two for
-    /// the DFrFT eigenvector computation. Default: 256.
+    /// Length of each analysis window in samples. Default: 256.
     pub window_size: usize,
     /// Number of samples to advance between consecutive frames. Default: 64.
     pub hop_size: usize,
@@ -125,89 +121,20 @@ pub struct StfrftResult {
     pub fractional_freqs: Vec<f64>,
     /// The fractional order α used.
     pub alpha: f64,
+    /// The window every frame was multiplied with.
+    pub window: Vec<f64>,
 }
 
-// ── Grünbaum DFrFT implementation ─────────────────────────────────────────────
-
-/// Compute the Grünbaum tridiagonal commuting matrix eigendecomposition for
-/// a DFT of size `n`.
-///
-/// Returns `(eigenvectors, eigenvalue_orders)`:
-/// - `eigenvectors`: column-major N×N matrix (stored row-major as Vec<Vec>)
-/// - `eigenvalue_orders`: for each eigenvector, an integer k ∈ {0,1,2,3} such
-///   that the corresponding DFT eigenvalue is `(-i)^k`.
-///
-/// The Grünbaum matrix is real-symmetric tridiagonal:
-/// ```text
-/// T[j,j]   = 2 cos(2πj/N)
-/// T[j,j±1] = 1   (circular boundary)
-/// ```
-fn grunbaum_eigendecomp(n: usize) -> FFTResult<(Vec<Vec<f64>>, Vec<i32>)> {
-    if n == 0 {
-        return Ok((vec![], vec![]));
-    }
-    if n == 1 {
-        return Ok((vec![vec![1.0]], vec![0]));
-    }
-
-    // Build the full real symmetric Grünbaum matrix (tridiagonal with circular BC):
-    // T[j,j]   = 2 cos(2πj/N)
-    // T[j,j+1] = T[j+1,j] = 1
-    // For the tridiagonal (non-circular) approximation we drop the (0,n-1) corner
-    // elements to keep it strictly tridiagonal; this is the standard approach.
-    let mut mat = vec![0.0_f64; n * n];
-    for j in 0..n {
-        mat[j * n + j] = 2.0 * (2.0 * PI * j as f64 / n as f64).cos();
-        if j + 1 < n {
-            mat[j * n + j + 1] = 1.0;
-            mat[(j + 1) * n + j] = 1.0;
-        }
-    }
-    // Add the circular corner elements
-    mat[n - 1] = 1.0;
-    mat[(n - 1) * n] = 1.0;
-
-    let mat = Array2::from_shape_fn((n, n), |(i, j)| mat[i * n + j]);
-    let (eigenvalues, columns) = symmetric_eigen(&mat.view())
-        .map_err(|e| FFTError::ComputationError(format!("Grünbaum matrix: {e}")))?;
-    let eigenvectors: Vec<Vec<f64>> = columns.columns().into_iter().map(|v| v.to_vec()).collect();
-
-    // Determine DFT eigenvalue order for each eigenvector.
-    // DFT eigenvalues are 1, −i, −1, i with approximate multiplicities.
-    // The Grünbaum eigenvalues split each degenerate subspace so we assign
-    // eigenvalue orders 0..3 in sorted eigenvalue order.
-    //
-    // Standard assignment: eigenvalues are real but map to DFT eigenvalue orders
-    // via the approximate DFT spectrum parity structure. We use the sign/index
-    // parity of sorted Grünbaum eigenvalues as a proxy:
-    // the j-th eigenvector (sorted descending by Grünbaum eigenvalue) corresponds
-    // to DFT eigenvalue (-i)^j.
-    let mut order_idx: Vec<usize> = (0..n).collect();
-    order_idx.sort_by(|&a, &b| {
-        eigenvalues[b]
-            .partial_cmp(&eigenvalues[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut ev_orders = vec![0_i32; n];
-    for (rank, &idx) in order_idx.iter().enumerate() {
-        ev_orders[idx] = (rank % 4) as i32;
-    }
-
-    Ok((eigenvectors, ev_orders))
-}
+// ── DFrFT ─────────────────────────────────────────────
 
 /// Compute the Discrete Fractional Fourier Transform of order α.
 ///
-/// Uses the Grünbaum tridiagonal commuting matrix approach:
-/// 1. Compute eigenvectors V and eigenvalue orders of the DFT matrix (Grünbaum).
-/// 2. DFrFT(alpha) = V * D^alpha * V^H where `D[k,k]` = (-i)^{order\_k}.
-///
-/// The fractional eigenvalue is: `(-i)^(order * α)` = `exp(-i π/2 · order · α)`.
+/// The order 1 is the DFT divided by √n, the order 2 takes `x[k]` to `x[-k mod n]`.
+/// The time grows with the third power of the length.
 ///
 /// # Arguments
 /// * `signal` – Complex input of arbitrary length.
-/// * `alpha` – Fractional order in [0, 4].
+/// * `alpha` – Fractional order; 4 is a period.
 ///
 /// # Errors
 /// Returns `FFTError` if the eigensolver fails.
@@ -223,49 +150,12 @@ fn grunbaum_eigendecomp(n: usize) -> FFTResult<(Vec<Vec<f64>>, Vec<i32>)> {
 ///     .map(|i| Complex64::new(if i == 0 { 1.0 } else { 0.0 }, 0.0))
 ///     .collect();
 ///
-/// // α = 0 should be (approximately) the identity
+/// // α = 0 is the identity
 /// let out = dfrft(&signal, 0.0).unwrap();
-/// assert_relative_eq!(out[0].re, 1.0, epsilon = 1e-8);
+/// assert_relative_eq!(out[0].re, 1.0, epsilon = 1e-12);
 /// ```
 pub fn dfrft(signal: &[Complex64], alpha: f64) -> FFTResult<Vec<Complex64>> {
-    let n = signal.len();
-    if n == 0 {
-        return Ok(vec![]);
-    }
-
-    let (eigvecs, ev_orders) = grunbaum_eigendecomp(n)?;
-
-    // Compute V^H * x  (project onto eigenbasis)
-    // eigvecs[k] is the k-th eigenvector (real), so V^H[k,j] = eigvecs[k][j]
-    let mut vhx = vec![Complex64::new(0.0, 0.0); n];
-    for k in 0..n {
-        let mut sum = Complex64::new(0.0, 0.0);
-        for j in 0..n {
-            // eigenvector k, component j — multiply by conjugate (eigvecs are real)
-            sum += Complex64::new(eigvecs[k][j], 0.0) * signal[j];
-        }
-        vhx[k] = sum;
-    }
-
-    // Multiply by fractional eigenvalue D^α: λ_k^α = exp(-i π/2 · order_k · α)
-    let mut dvhx = vec![Complex64::new(0.0, 0.0); n];
-    for k in 0..n {
-        let angle = -PI / 2.0 * ev_orders[k] as f64 * alpha;
-        let frac_eig = Complex64::new(angle.cos(), angle.sin());
-        dvhx[k] = frac_eig * vhx[k];
-    }
-
-    // Multiply by V: result[j] = Σ_k eigvecs[k][j] * dvhx[k]
-    let mut result = vec![Complex64::new(0.0, 0.0); n];
-    for j in 0..n {
-        let mut sum = Complex64::new(0.0, 0.0);
-        for k in 0..n {
-            sum += Complex64::new(eigvecs[k][j], 0.0) * dvhx[k];
-        }
-        result[j] = sum;
-    }
-
-    Ok(result)
+    dft_power::exact(signal, dft_power::checked(alpha)?)
 }
 
 // ── STFRFT ────────────────────────────────────────────────────────────────────
@@ -358,13 +248,17 @@ pub fn stfrft(signal: &[f64], config: &StfrftConfig) -> FFTResult<StfrftResult> 
         time_centers,
         fractional_freqs,
         alpha: config.alpha,
+        window,
     })
 }
 
 /// Inverse Short-Time Fractional Fourier Transform via overlap-add.
 ///
 /// Reconstructs the time-domain signal from an [`StfrftResult`] by applying
-/// the inverse DFrFT (order −α) to each frame and overlap-adding the results.
+/// the inverse DFrFT (order −α) to each frame and overlap-adding the results. The
+/// frames are weighted with the window, and the sum is divided by the sum of the
+/// squared windows, so that unchanged coefficients give back the signal. Samples that
+/// no frame covers, or only with a window value of zero, are zero.
 ///
 /// # Arguments
 /// * `result` – STFRFT coefficients as returned by [`stfrft`].
@@ -375,7 +269,8 @@ pub fn stfrft(signal: &[f64], config: &StfrftConfig) -> FFTResult<StfrftResult> 
 /// Reconstructed real-valued signal of length `signal_length`.
 ///
 /// # Errors
-/// Returns `FFTError` if the inverse DFrFT computation fails.
+/// Returns `FFTError` if `hop_size` is zero or if the window does not have the length
+/// of the frames.
 ///
 /// # Examples
 /// ```no_run
@@ -398,7 +293,16 @@ pub fn istfrft(
 ) -> FFTResult<Vec<f64>> {
     let n_frames = result.coefficients.shape()[0];
     let win_size = result.coefficients.shape()[1];
-    let hop = if hop_size > 0 { hop_size } else { 1 };
+    let window = &result.window;
+    if hop_size == 0 {
+        return Err(FFTError::ValueError("Hop size must be > 0".to_string()));
+    }
+    if window.len() != win_size {
+        return Err(FFTError::ValueError(format!(
+            "The window has {} values for frames of {win_size}",
+            window.len()
+        )));
+    }
 
     let mut output = vec![0.0_f64; signal_length];
     let mut norm = vec![0.0_f64; signal_length];
@@ -407,7 +311,7 @@ pub fn istfrft(
     let inv_alpha = -result.alpha;
 
     for frame_idx in 0..n_frames {
-        let start = frame_idx * hop;
+        let start = frame_idx * hop_size;
 
         // Extract frame coefficients
         let frame: Vec<Complex64> = (0..win_size)
@@ -421,13 +325,12 @@ pub fn istfrft(
         for i in 0..win_size {
             let sig_idx = start + i;
             if sig_idx < signal_length {
-                output[sig_idx] += recon[i].re;
-                norm[sig_idx] += 1.0;
+                output[sig_idx] += recon[i].re * window[i];
+                norm[sig_idx] += window[i] * window[i];
             }
         }
     }
 
-    // Normalise by overlap count
     for i in 0..signal_length {
         if norm[i] > 0.0 {
             output[i] /= norm[i];
@@ -472,7 +375,6 @@ mod tests {
 
     #[test]
     fn test_dfrft_alpha_1_matches_dft() {
-        // DFrFT(α=1) should approximate the DFT.
         let n = 8;
         let signal: Vec<f64> = (0..n)
             .map(|i| (2.0 * PI * i as f64 / n as f64).cos())
@@ -483,63 +385,27 @@ mod tests {
         let dfrft_out = dfrft(&signal_complex, 1.0).expect("dfrft failed");
         let dft_ref = naive_dft(&signal);
 
-        // The DFrFT(1) should match DFT up to normalisation factor; check shapes
-        // by checking the dominant frequency is at the same bin.
-        let dfrft_mags: Vec<f64> = dfrft_out
-            .iter()
-            .map(|c| (c.re * c.re + c.im * c.im).sqrt())
-            .collect();
-        let dft_mags: Vec<f64> = dft_ref
-            .iter()
-            .map(|c| (c.re * c.re + c.im * c.im).sqrt())
-            .collect();
-
-        let dfrft_peak = dfrft_mags
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-
-        let dft_peak = dft_mags
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-
-        assert_eq!(
-            dfrft_peak, dft_peak,
-            "DFrFT and DFT should have same peak frequency bin"
-        );
+        for (a, b) in dfrft_out.iter().zip(&dft_ref) {
+            assert!((a - b / 8.0_f64.sqrt()).norm() < 1e-13, "{a} {b}");
+        }
     }
 
     #[test]
     fn test_dfrft_alpha_2_time_reversal() {
-        // The Grünbaum DFrFT is an approximation to the continuous FrFT via
-        // the commuting tridiagonal matrix eigenvectors. For α=2, the continuous
-        // FrFT is exact time-reversal, but the discrete approximation only
-        // satisfies the group property DFrFT(α) ∘ DFrFT(β) ≈ DFrFT(α+β).
-        //
-        // We verify the group property: DFrFT(4) ≈ identity.
         let n = 8;
         let signal: Vec<Complex64> = (0..n)
             .map(|i| Complex64::new((PI * i as f64 / n as f64).sin(), 0.0))
             .collect();
 
-        // Apply DFrFT four times with α=1 each: total = DFrFT(4) ≈ identity
-        let step1 = dfrft(&signal, 1.0).expect("dfrft step1 failed");
-        let step2 = dfrft(&step1, 1.0).expect("dfrft step2 failed");
-        let step3 = dfrft(&step2, 1.0).expect("dfrft step3 failed");
-        let step4 = dfrft(&step3, 1.0).expect("dfrft step4 failed");
-
-        // DFrFT(4) should approximately recover the original signal
+        let once = dfrft(&signal, 1.0).expect("dfrft step1 failed");
+        let twice = dfrft(&once, 1.0).expect("dfrft step2 failed");
         for i in 0..n {
-            let diff = (step4[i].re - signal[i].re).abs() + (step4[i].im - signal[i].im).abs();
-            assert!(
-                diff < 0.3,
-                "Group property DFrFT(4)≈I violated at index {i}: diff={diff}"
-            );
+            assert!((twice[i] - signal[(n - i) % n]).norm() < 1e-13, "{i}");
+        }
+        let quarter = dfrft(&twice, 1.3).expect("dfrft step3 failed");
+        let back = dfrft(&quarter, 0.7).expect("dfrft step4 failed");
+        for i in 0..n {
+            assert!((back[i] - signal[i]).norm() < 1e-13, "{i}");
         }
     }
 
@@ -673,6 +539,35 @@ mod tests {
     }
 
     #[test]
+    fn test_istfrft_roundtrip_with_windows() {
+        let signal: Vec<f64> = (0..120).map(|i| (i as f64 * 0.3).sin() + 0.4).collect();
+        for window_type in [
+            WindowType::Gaussian,
+            WindowType::Hamming,
+            WindowType::Hann,
+            WindowType::Blackman,
+            WindowType::Rectangular,
+        ] {
+            for window_size in [15, 16] {
+                let cfg = StfrftConfig {
+                    alpha: 0.6,
+                    window_size,
+                    hop_size: 5,
+                    window_type: window_type.clone(),
+                    oversample: false,
+                };
+                let result = stfrft(&signal, &cfg).expect("stfrft failed");
+                let recon = istfrft(&result, signal.len(), 5).expect("istfrft failed");
+                // The last frame ends at a multiple of 5 plus the window size.
+                for i in 1..115 {
+                    let error = (recon[i] - signal[i]).abs();
+                    assert!(error < 1e-10, "{window_type:?} {window_size} {i}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_window_type_samples_correct_length() {
         for size in [8, 16, 64, 256] {
             for wt in [
@@ -694,24 +589,16 @@ mod tests {
 
     #[test]
     fn test_dfrft_energy_approximately_preserved() {
-        // The DFrFT should (approximately) preserve signal energy for α=1
-        // (Parseval's theorem for DFT, up to normalisation by N).
         let n = 16;
         let signal: Vec<Complex64> = (0..n)
             .map(|i| Complex64::new((PI * i as f64 / n as f64).sin(), 0.0))
             .collect();
 
-        let out = dfrft(&signal, 1.0).expect("dfrft failed");
+        let out = dfrft(&signal, 0.4).expect("dfrft failed");
 
         let energy_in: f64 = signal.iter().map(|c| c.re * c.re + c.im * c.im).sum();
         let energy_out: f64 = out.iter().map(|c| c.re * c.re + c.im * c.im).sum();
 
-        // Energy in DFT output = N * energy of input (unnormalised DFT)
-        // Our DFrFT is unitary, so energy should be preserved (or close)
-        let ratio = energy_out / energy_in;
-        assert!(
-            ratio > 0.1,
-            "Energy ratio {ratio} too small — DFrFT destroyed energy"
-        );
+        assert!((energy_out / energy_in - 1.0).abs() < 1e-13);
     }
 }
