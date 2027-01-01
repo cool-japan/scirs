@@ -13,9 +13,9 @@ use crate::unconstrained::descent;
 use crate::unconstrained::Bounds;
 use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 
-type Function<'a> = &'a dyn Fn(&[f64]) -> f64;
-type VectorFunction<'a> = &'a dyn Fn(&[f64]) -> Array1<f64>;
-type MatrixFunction<'a> = &'a dyn Fn(&[f64]) -> Array2<f64>;
+pub(crate) type Function<'a> = &'a dyn Fn(&[f64]) -> f64;
+pub(crate) type VectorFunction<'a> = &'a dyn Fn(&[f64]) -> Array1<f64>;
+pub(crate) type MatrixFunction<'a> = &'a dyn Fn(&[f64]) -> Array2<f64>;
 
 /// One constraint function `fun(x) >= 0`, or `= 0`
 pub(crate) struct Row<'a> {
@@ -93,6 +93,69 @@ pub(crate) fn rows_of(constraints: &[Constraint]) -> Vec<Row<'_>> {
             equality: c.kind == ConstraintKind::Equality,
         })
         .collect()
+}
+
+/// A program whose inequalities are written as `g(x) <= 0`
+pub(crate) struct Program<'a> {
+    pub fun: Function<'a>,
+    pub grad: Option<VectorFunction<'a>>,
+    pub equalities: Vec<Function<'a>>,
+    pub inequalities: Vec<Function<'a>>,
+    pub bounds: Option<Bounds>,
+    pub eps: f64,
+}
+
+/// The minimum of a [`Program`]
+///
+/// At the minimum, the gradients of the constraints times the multipliers add up to the negative
+/// gradient of the objective.
+pub(crate) struct Solved {
+    pub outcome: NlpOutcome,
+    pub equalities: Vec<f64>,
+    pub inequalities: Vec<f64>,
+    pub nfev: usize,
+    pub ngev: usize,
+}
+
+impl Program<'_> {
+    pub fn minimize(&self, x0: &[f64], settings: &SqpSettings) -> Result<Solved, OptimizeError> {
+        let n = x0.len();
+        if n == 0 {
+            return Err(OptimizeError::InvalidInput(
+                "The initial point must be non-empty".to_string(),
+            ));
+        }
+        let negated: Vec<_> = self
+            .inequalities
+            .iter()
+            .map(|g| move |x: &[f64]| -g(x))
+            .collect();
+        let row = |fun, equality| Row {
+            fun,
+            jac: None,
+            equality,
+        };
+        let rows = self
+            .equalities
+            .iter()
+            .map(|h| row(*h, true))
+            .chain(negated.iter().map(|g| row(g as Function<'_>, false)))
+            .collect();
+        let bounds = self.bounds.clone().unwrap_or(Bounds {
+            lower: vec![None; n],
+            upper: vec![None; n],
+        });
+        let mut nlp = Nlp::new(n, self.fun, self.grad, None, rows, bounds, self.eps);
+        let outcome = minimize_nlp(&mut nlp, x0, settings)?;
+        let m = self.equalities.len();
+        Ok(Solved {
+            equalities: outcome.multipliers.iter().take(m).map(|v| -v).collect(),
+            inequalities: outcome.multipliers.iter().skip(m).copied().collect(),
+            outcome,
+            nfev: nlp.nfev,
+            ngev: nlp.ngev,
+        })
+    }
 }
 
 /// The values of the constraints that are not bounds
@@ -284,6 +347,8 @@ pub(crate) struct SqpSettings {
     pub ctol: f64,
     pub globalization: Globalization,
     pub curvature: Curvature,
+    /// First radius of the trust region
+    pub radius: f64,
 }
 
 /// How a constrained minimization ended
@@ -298,6 +363,9 @@ pub(crate) struct NlpOutcome {
     pub nit: usize,
     pub success: bool,
     pub message: String,
+    /// The last weight of the violation in the penalty function
+    pub penalty: f64,
+    pub radius: f64,
 }
 
 impl NlpOutcome {
@@ -320,12 +388,12 @@ impl NlpOutcome {
     }
 }
 
-fn largest(v: &Array1<f64>) -> f64 {
+pub(crate) fn largest(v: &Array1<f64>) -> f64 {
     v.iter().fold(0.0, |m: f64, v| m.max(v.abs()))
 }
 
 /// A matrix near to `h` that is positive definite
-fn positive_definite(h: &Array2<f64>) -> Array2<f64> {
+pub(crate) fn positive_definite(h: &Array2<f64>) -> Array2<f64> {
     let n = h.nrows();
     let mut shifted = (h + &h.t()) * 0.5;
     let scale = h.iter().fold(1e-8, |m: f64, v| m.max(v.abs()));
@@ -441,7 +509,7 @@ pub(crate) fn minimize_nlp(
     let mut fresh = true;
     let mut multipliers: Array1<f64> = Array1::zeros(m);
     let mut penalty: f64 = 1.0;
-    let mut radius: f64 = 1.0;
+    let mut radius = settings.radius;
     let mut stationarity = f64::INFINITY;
     let mut nit = 0;
     let mut stalls = 0;
@@ -708,6 +776,8 @@ pub(crate) fn minimize_nlp(
         nit,
         success,
         message,
+        penalty,
+        radius,
     })
 }
 
@@ -738,6 +808,7 @@ pub(crate) fn minimize_with_options(
         ctol: options.ctol.unwrap_or(1e-8),
         globalization,
         curvature,
+        radius: 1.0,
     };
     let outcome = minimize_nlp(&mut nlp, x0, &settings)?;
     if options.disp {

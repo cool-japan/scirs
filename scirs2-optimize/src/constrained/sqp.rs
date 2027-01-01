@@ -139,6 +139,7 @@ where
         ctol: options.constraint_tol,
         globalization: Globalization::LineSearch,
         curvature: Curvature::Bfgs,
+        radius: 1.0,
     };
     let outcome = minimize_nlp(&mut nlp, &x0.to_vec(), &settings)?;
     let of_kind = |equality: bool| -> Array1<f64> {

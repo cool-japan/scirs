@@ -25,9 +25,15 @@
 //!   Unconstrained Minimization Techniques." SIAM.
 //! - Nocedal, J. & Wright, S.J. (2006). "Numerical Optimization." Chapter 17.
 
+use super::augmented_lagrangian::{minimize_augmented_lagrangian, AugmentedLagrangianOptions};
+use super::nlp::{Curvature, Function, Globalization, Program, SqpSettings};
 use crate::error::{OptimizeError, OptimizeResult};
 use crate::result::OptimizeResults;
+use crate::unconstrained::descent::{
+    minimize_by_descent, norm, Correction, Outcome, Problem, QuasiNewton, Stopping,
+};
 use scirs2_core::ndarray::{Array1, ArrayView1};
+use std::cell::Cell;
 
 /// Type of penalty method
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,151 +123,63 @@ impl From<PenaltyResult> for OptimizeResults<f64> {
     }
 }
 
-/// Internal gradient-based minimizer for penalty subproblems.
-/// Uses L-BFGS-like updates with simple backtracking line search.
-fn minimize_penalty_subproblem<P>(
-    penalty_fn: P,
+/// Minimize `f(x) + Σ value(c_i(x))`, where `part` gives the value and its derivative
+///
+/// The gradient is put together from those of the functions. Differences of the sum would lose
+/// them in the rounding errors of a large penalty.
+fn minimize_penalized(
+    f: Function<'_>,
+    parts: &[(Function<'_>, &dyn Fn(f64) -> (f64, f64))],
     x0: &[f64],
     max_iter: usize,
     gtol: f64,
     eps: f64,
     nfev: &mut usize,
-) -> Vec<f64>
-where
-    P: Fn(&[f64]) -> f64,
-{
-    let n = x0.len();
-    let mut x = x0.to_vec();
-    let m = 5usize; // L-BFGS history
-
-    let mut s_hist: Vec<Vec<f64>> = Vec::new();
-    let mut y_hist: Vec<Vec<f64>> = Vec::new();
-    let mut rho_hist: Vec<f64> = Vec::new();
-
-    let compute_grad = |xv: &[f64], nfev: &mut usize| -> Vec<f64> {
-        let h = eps;
-        let mut g = vec![0.0; n];
-        let mut xp = xv.to_vec();
-        let mut xm = xv.to_vec();
-        *nfev += 2 * n;
-        for i in 0..n {
-            xp[i] = xv[i] + h;
-            xm[i] = xv[i] - h;
-            g[i] = (penalty_fn(&xp) - penalty_fn(&xm)) / (2.0 * h);
-            xp[i] = xv[i];
-            xm[i] = xv[i];
-        }
-        g
+) -> OptimizeResult<Outcome> {
+    let evaluations = Cell::new(0);
+    let gradient_of = |fun: Function<'_>, x: &Array1<f64>| {
+        let mut fun = |x: &ArrayView1<f64>| fun(&x.to_vec());
+        let mut problem = Problem::new(&mut fun, None, None, None, eps);
+        let gradient = problem.gradient(x, 0.0);
+        evaluations.set(evaluations.get() + problem.nfev);
+        gradient
     };
-
-    let mut g = compute_grad(&x, nfev);
-
-    for _iter in 0..max_iter {
-        let gnorm: f64 = g.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if gnorm < gtol {
-            break;
-        }
-
-        // L-BFGS two-loop recursion
-        let mut q = g.clone();
-        let hist_len = s_hist.len();
-        let mut alpha_hist = vec![0.0_f64; hist_len];
-
-        for i in (0..hist_len).rev() {
-            let si = &s_hist[i];
-            let yi = &y_hist[i];
-            let rho_i = rho_hist[i];
-            let dot: f64 = si.iter().zip(q.iter()).map(|(&s, &qi)| s * qi).sum();
-            alpha_hist[i] = rho_i * dot;
-            let a = alpha_hist[i];
-            for j in 0..n {
-                q[j] -= a * yi[j];
+    let mut value = |x: &ArrayView1<f64>| {
+        let x = x.to_vec();
+        f(&x) + parts.iter().map(|(c, part)| part(c(&x)).0).sum::<f64>()
+    };
+    let gradient = |x: &ArrayView1<f64>| -> Array1<f64> {
+        let x = x.to_owned();
+        let at = x.to_vec();
+        // The search stops with an error at values that are not finite.
+        let undefined = |_| Array1::from_elem(x.len(), f64::NAN);
+        let mut sum = gradient_of(f, &x).unwrap_or_else(undefined);
+        for (c, part) in parts {
+            let slope = part(c(&at)).1;
+            if slope != 0.0 {
+                sum.scaled_add(slope, &gradient_of(*c, &x).unwrap_or_else(undefined));
             }
         }
-
-        // Initial Hessian scaling
-        let mut r = if hist_len > 0 {
-            let last_s = &s_hist[hist_len - 1];
-            let last_y = &y_hist[hist_len - 1];
-            let sy: f64 = last_s.iter().zip(last_y.iter()).map(|(&s, &y)| s * y).sum();
-            let yy: f64 = last_y.iter().map(|v| v * v).sum();
-            let scale = if yy > 1e-15 { sy / yy } else { 1.0 };
-            q.iter().map(|&qi| scale * qi).collect::<Vec<f64>>()
-        } else {
-            q.clone()
-        };
-
-        for i in 0..hist_len {
-            let si = &s_hist[i];
-            let yi = &y_hist[i];
-            let rho_i = rho_hist[i];
-            let dot: f64 = yi.iter().zip(r.iter()).map(|(&y, &ri)| y * ri).sum();
-            let beta = rho_i * dot;
-            let diff = alpha_hist[i] - beta;
-            for j in 0..n {
-                r[j] += si[j] * diff;
-            }
-        }
-
-        // Direction: d = -r
-        let d: Vec<f64> = r.iter().map(|v| -v).collect();
-
-        // Backtracking line search
-        *nfev += 1;
-        let fx = penalty_fn(&x);
-        let dg: f64 = d.iter().zip(g.iter()).map(|(&di, &gi)| di * gi).sum();
-        let mut alpha = 1.0_f64;
-
-        for _ls in 0..20 {
-            let xnew: Vec<f64> = x
-                .iter()
-                .zip(d.iter())
-                .map(|(&xi, &di)| xi + alpha * di)
-                .collect();
-            *nfev += 1;
-            let fnew = penalty_fn(&xnew);
-            if fnew <= fx + 1e-4 * alpha * dg.min(0.0) {
-                break;
-            }
-            alpha *= 0.5;
-        }
-
-        let xnew: Vec<f64> = x
-            .iter()
-            .zip(d.iter())
-            .map(|(&xi, &di)| xi + alpha * di)
-            .collect();
-        let gnew = compute_grad(&xnew, nfev);
-
-        // L-BFGS update
-        let s: Vec<f64> = xnew
-            .iter()
-            .zip(x.iter())
-            .map(|(&xni, &xi)| xni - xi)
-            .collect();
-        let y: Vec<f64> = gnew
-            .iter()
-            .zip(g.iter())
-            .map(|(&gni, &gi)| gni - gi)
-            .collect();
-        let sy: f64 = s.iter().zip(y.iter()).map(|(&si, &yi)| si * yi).sum();
-
-        if sy > 1e-10 {
-            if s_hist.len() >= m {
-                s_hist.remove(0);
-                y_hist.remove(0);
-                rho_hist.remove(0);
-            }
-            s_hist.push(s);
-            y_hist.push(y);
-            rho_hist.push(1.0 / sy);
-        }
-
-        x = xnew;
-        g = gnew;
-    }
-
-    x
+        sum
+    };
+    let mut problem = Problem::new(&mut value, Some(&gradient), None, None, 0.0);
+    let stopping = Stopping {
+        gtol,
+        ftol: 1e-15,
+        xtol: 1e-14,
+        max_iter,
+        max_fev: None,
+    };
+    let outcome = minimize_by_descent(
+        &mut problem,
+        Array1::from(x0.to_vec()),
+        &stopping,
+        None,
+        None,
+        &mut QuasiNewton::new(Correction::Bfgs),
+    );
+    *nfev += problem.nfev + evaluations.get();
+    outcome
 }
 
 /// Penalty method solver
@@ -372,74 +290,70 @@ impl PenaltyMethod {
         E: Fn(&[f64]) -> f64,
         G: Fn(&[f64]) -> f64,
     {
+        let options = &self.options;
         let mut x = x0.to_vec();
-        let mut mu = self.options.mu_init;
-        let mut nfev_total = 0usize;
-        let mut nit = 0usize;
-
-        for _outer in 0..self.options.max_outer_iter {
+        let mut mu = options.mu_init;
+        let mut nfev = 0;
+        let mut nit = 0;
+        let (success, message) = loop {
+            if nit >= options.max_outer_iter {
+                break (false, "Maximum outer iterations reached".to_string());
+            }
             nit += 1;
-            let mu_local = mu;
-
-            // Build penalty function capturing current state
-            let penalty_at = |xv: &[f64]| -> f64 {
-                let obj = f(xv);
-                let penalty: f64 = eq_cons
-                    .iter()
-                    .map(|e| mu_local * e(xv).powi(2))
-                    .sum::<f64>()
-                    + ineq_cons
+            let equality = |c: f64| (mu * c * c, 2.0 * mu * c);
+            let inequality = |c: f64| (mu * c.max(0.0).powi(2), 2.0 * mu * c.max(0.0));
+            let parts: Vec<(Function<'_>, &dyn Fn(f64) -> (f64, f64))> = eq_cons
+                .iter()
+                .map(|h| (h as Function<'_>, &equality as _))
+                .chain(
+                    ineq_cons
                         .iter()
-                        .map(|g| mu_local * g(xv).max(0.0).powi(2))
-                        .sum::<f64>();
-                obj + penalty
-            };
-
-            let new_x = minimize_penalty_subproblem(
-                penalty_at,
+                        .map(|g| (g as Function<'_>, &inequality as _)),
+                )
+                .collect();
+            let outcome = minimize_penalized(
+                &f,
+                &parts,
                 &x,
                 1000,
-                self.options.optimality_tol,
-                self.options.eps,
-                &mut nfev_total,
-            );
-            x = new_x;
-
-            // Check convergence after minimization
-            let cv = self.compute_violation(&x, eq_cons, ineq_cons);
-            if cv <= self.options.constraint_tol {
-                let fun = f(&x);
-                return Ok(PenaltyResult {
-                    x: Array1::from_vec(x),
-                    fun,
-                    nit,
-                    nfev: nfev_total,
-                    success: true,
-                    message: "Converged: constraint violation below tolerance".to_string(),
-                    mu,
-                    constraint_violation: cv,
-                });
+                options.optimality_tol,
+                options.eps,
+                &mut nfev,
+            )?;
+            // Where the penalty is too small, there may be no minimum to start from.
+            let moved = outcome.f.is_finite() && outcome.x.iter().all(|v| v.abs() < 1e10);
+            if moved {
+                x = outcome.x.to_vec();
             }
-
-            mu = (mu * self.options.mu_factor).min(self.options.mu_max);
-        }
-
-        let cv = self.compute_violation(&x, eq_cons, ineq_cons);
-        let fun = f(&x);
-        let success = cv <= self.options.constraint_tol;
+            let scale = 1.0 + mu;
+            let minimal =
+                outcome.success || norm(&outcome.g) <= 1e3 * options.optimality_tol * scale;
+            if moved
+                && minimal
+                && self.compute_violation(&x, eq_cons, ineq_cons) <= options.constraint_tol
+            {
+                break (
+                    true,
+                    "Converged: constraint violation below tolerance".to_string(),
+                );
+            }
+            if mu >= options.mu_max {
+                break (
+                    false,
+                    "The constraints are violated even with the largest penalty".to_string(),
+                );
+            }
+            mu = (mu * options.mu_factor).min(options.mu_max);
+        };
         Ok(PenaltyResult {
+            fun: f(&x),
+            constraint_violation: self.compute_violation(&x, eq_cons, ineq_cons),
             x: Array1::from_vec(x),
-            fun,
             nit,
-            nfev: nfev_total,
+            nfev,
             success,
-            message: if success {
-                "Converged".to_string()
-            } else {
-                format!("Maximum outer iterations reached (cv={:.2e})", cv)
-            },
+            message,
             mu,
-            constraint_violation: cv,
         })
     }
 
@@ -463,66 +377,67 @@ impl PenaltyMethod {
             }
         }
 
+        let options = &self.options;
         let mut x = x0.to_vec();
-        let mut mu = self.options.mu_init;
-        let mut nfev_total = 0usize;
-        let mut nit = 0usize;
-
-        for _outer in 0..self.options.max_outer_iter {
+        let mut mu = options.mu_init;
+        let mut nfev = 0;
+        let mut nit = 0;
+        // `μ` times the number of constraints bounds the distance to the minimum of a convex
+        // problem.
+        let last = 1e-3 * options.constraint_tol / ineq_cons.len().max(1) as f64;
+        let (success, message) = loop {
+            if nit >= options.max_outer_iter {
+                break (false, "Maximum outer iterations reached".to_string());
+            }
             nit += 1;
-            if mu < 1e-12 {
-                break;
-            }
-
-            let mu_local = mu;
-
-            let barrier_fn = |xv: &[f64]| -> f64 {
-                let obj = f(xv);
-                let barrier: f64 = ineq_cons
-                    .iter()
-                    .map(|g| {
-                        let gv = g(xv);
-                        if gv < -1e-15 {
-                            -mu_local * gv.abs().ln()
-                        } else {
-                            f64::INFINITY
-                        }
-                    })
-                    .sum();
-                obj + barrier
+            let barrier = |c: f64| {
+                if c < 0.0 {
+                    (-mu * (-c).ln(), -mu / c)
+                } else {
+                    (f64::INFINITY, f64::INFINITY)
+                }
             };
-
-            let new_x = minimize_penalty_subproblem(
-                barrier_fn,
-                &x,
-                500,
-                mu * 0.01,
-                self.options.eps,
-                &mut nfev_total,
-            );
-
-            // Accept only if still feasible
-            let feasible = ineq_cons.iter().all(|g| g(&new_x) < 0.0);
-            if feasible {
-                x = new_x;
+            let parts: Vec<(Function<'_>, &dyn Fn(f64) -> (f64, f64))> = ineq_cons
+                .iter()
+                .map(|g| (g as Function<'_>, &barrier as _))
+                .collect();
+            let gtol = options.optimality_tol.max(0.01 * mu);
+            let outcome = minimize_penalized(&f, &parts, &x, 1000, gtol, options.eps, &mut nfev)?;
+            let inside = ineq_cons
+                .iter()
+                .all(|g| g(outcome.x.as_slice().unwrap_or(x0)) < 0.0);
+            if !inside || !outcome.f.is_finite() || outcome.x.iter().any(|v| v.abs() > 1e10) {
+                break (false, "The barrier function has no minimum".to_string());
             }
-
-            mu /= self.options.mu_factor;
-        }
-
-        let fun = f(&x);
+            let residual = norm(&outcome.g);
+            x = outcome.x.to_vec();
+            if mu <= last {
+                let minimal = outcome.success || residual <= 1e-5;
+                break if minimal {
+                    (true, "Interior penalty completed".to_string())
+                } else {
+                    (false, outcome.message)
+                };
+            }
+            mu = (mu / options.mu_factor.max(1.1)).max(last);
+        };
         Ok(PenaltyResult {
-            fun,
+            fun: f(&x),
             x: Array1::from_vec(x),
             nit,
-            nfev: nfev_total,
-            success: true,
-            message: "Interior penalty completed".to_string(),
+            nfev,
+            success,
+            message,
             mu,
             constraint_violation: 0.0,
         })
     }
 
+    /// The minimum of `f + μ · violation`, whose kinks a descent method cannot pass
+    ///
+    /// Each iteration minimizes a quadratic model of `f` plus the violation of the linearized
+    /// constraints (Fletcher, "Practical Methods of Optimization", 2nd ed., section 14.4). `μ` is
+    /// raised above the multipliers, from where on the minimum is that of the problem itself.
     fn solve_l1_slice<F, E, G>(
         &self,
         f: F,
@@ -535,64 +450,37 @@ impl PenaltyMethod {
         E: Fn(&[f64]) -> f64,
         G: Fn(&[f64]) -> f64,
     {
-        let mut x = x0.to_vec();
-        let mu = self.options.mu_init;
-        let mut nfev_total = 0usize;
-        let mut nit = 0usize;
-
-        for _outer in 0..self.options.max_outer_iter {
-            nit += 1;
-
-            let l1_fn = |xv: &[f64]| -> f64 {
-                let obj = f(xv);
-                let penalty: f64 = eq_cons.iter().map(|e| mu * e(xv).abs()).sum::<f64>()
-                    + ineq_cons.iter().map(|g| mu * g(xv).max(0.0)).sum::<f64>();
-                obj + penalty
-            };
-
-            let new_x = minimize_penalty_subproblem(
-                l1_fn,
-                &x,
-                1000,
-                self.options.optimality_tol,
-                self.options.eps,
-                &mut nfev_total,
-            );
-            x = new_x;
-
-            // Check convergence
-            let eq_cv: f64 = eq_cons.iter().map(|e| e(&x).abs()).sum();
-            let ineq_cv: f64 = ineq_cons.iter().map(|g| g(&x).max(0.0)).sum();
-            let cv = eq_cv + ineq_cv;
-
-            if cv <= self.options.constraint_tol {
-                let fun = f(&x);
-                return Ok(PenaltyResult {
-                    x: Array1::from_vec(x),
-                    fun,
-                    nit,
-                    nfev: nfev_total,
-                    success: true,
-                    message: "L1 penalty converged".to_string(),
-                    mu,
-                    constraint_violation: cv,
-                });
-            }
+        let options = &self.options;
+        let solved = Program {
+            fun: &f,
+            grad: None,
+            equalities: eq_cons.iter().map(|h| h as Function<'_>).collect(),
+            inequalities: ineq_cons.iter().map(|g| g as Function<'_>).collect(),
+            bounds: None,
+            eps: options.eps,
         }
-
-        let eq_cv: f64 = eq_cons.iter().map(|e| e(&x).abs()).sum();
-        let ineq_cv: f64 = ineq_cons.iter().map(|g| g(&x).max(0.0)).sum();
-        let cv = eq_cv + ineq_cv;
-        let fun = f(&x);
+        .minimize(
+            x0,
+            &SqpSettings {
+                max_iter: options.max_outer_iter.saturating_mul(10),
+                ftol: options.optimality_tol,
+                gtol: options.optimality_tol,
+                ctol: options.constraint_tol,
+                globalization: Globalization::TrustRegion,
+                curvature: Curvature::Bfgs,
+                radius: 1.0,
+            },
+        )?;
+        let outcome = solved.outcome;
         Ok(PenaltyResult {
-            x: Array1::from_vec(x),
-            fun,
-            nit,
-            nfev: nfev_total,
-            success: cv <= self.options.constraint_tol,
-            message: "L1 penalty max iterations reached".to_string(),
-            mu,
-            constraint_violation: cv,
+            x: outcome.at.x,
+            fun: outcome.at.f,
+            nit: outcome.nit,
+            nfev: solved.nfev,
+            success: outcome.success,
+            message: outcome.message,
+            mu: outcome.penalty,
+            constraint_violation: outcome.violation,
         })
     }
 }
@@ -870,10 +758,10 @@ pub struct AugLagOptions {
     pub constraint_tol: f64,
     /// Optimality tolerance passed to the inner unconstrained sub-solver.
     pub optimality_tol: f64,
-    /// Finite-difference step for inner gradient computation.
+    /// Finite-difference step for inner gradient computation (without effect: chosen by the solver)
     pub eps: f64,
-    /// Required relative reduction in violation before multipliers are updated
-    /// (otherwise only the penalty grows).
+    /// Required relative reduction in violation (without effect: the penalty grows unless the
+    /// violation falls to a quarter)
     pub violation_reduction_threshold: f64,
 }
 
@@ -985,17 +873,6 @@ impl AugmentedLagrangianSolver {
         AugmentedLagrangianSolver { options }
     }
 
-    /// Compute total constraint violation (L2 norm of violations).
-    fn compute_violation<E, G>(&self, x: &[f64], eq_cons: &[E], ineq_cons: &[G]) -> f64
-    where
-        E: Fn(&[f64]) -> f64,
-        G: Fn(&[f64]) -> f64,
-    {
-        let eq_sq: f64 = eq_cons.iter().map(|h| h(x).powi(2)).sum();
-        let ineq_sq: f64 = ineq_cons.iter().map(|g| g(x).max(0.0).powi(2)).sum();
-        (eq_sq + ineq_sq).sqrt()
-    }
-
     /// Solve the augmented Lagrangian problem.
     ///
     /// # Arguments
@@ -1015,132 +892,42 @@ impl AugmentedLagrangianSolver {
         E: Fn(&[f64]) -> f64,
         G: Fn(&[f64]) -> f64,
     {
-        let n_eq = eq_cons.len();
-        let n_ineq = ineq_cons.len();
-
-        // Initialise multipliers at zero
-        let mut lambda_eq = vec![0.0_f64; n_eq];
-        let mut lambda_ineq = vec![0.0_f64; n_ineq];
-        let mut rho = self.options.rho_init;
-
-        let mut x = x0.to_vec();
-        let mut nfev_total = 0usize;
-        let mut nit = 0usize;
-        let mut prev_violation = f64::INFINITY;
-
-        for _outer in 0..self.options.max_outer_iter {
-            nit += 1;
-
-            // Snapshot multipliers and penalty for the closure
-            let lam_eq_snap = lambda_eq.clone();
-            let lam_ineq_snap = lambda_ineq.clone();
-            let rho_snap = rho;
-
-            // Augmented Lagrangian function
-            let aug_lag = |xv: &[f64]| -> f64 {
-                let mut val = f(xv);
-
-                // Equality terms: λ_j h_j + (ρ/2) h_j²
-                for (j, h) in eq_cons.iter().enumerate() {
-                    let hv = h(xv);
-                    val += lam_eq_snap[j] * hv + 0.5 * rho_snap * hv * hv;
-                }
-
-                // Inequality terms (Rockafellar shifted form)
-                // If  g_i + λ_i/ρ > 0  (active or violated):
-                //   contribution = λ_i g_i + (ρ/2) g_i²
-                //               = (1/(2ρ)) [ (λ_i + ρ g_i)² - λ_i² ]
-                // If  g_i + λ_i/ρ <= 0 (inactive, well inside feasible region):
-                //   contribution = -λ_i²/(2ρ)  [constant w.r.t. x, omit]
-                for (i, g) in ineq_cons.iter().enumerate() {
-                    let gv = g(xv);
-                    let shifted = gv + lam_ineq_snap[i] / rho_snap;
-                    if shifted > 0.0 {
-                        val += lam_ineq_snap[i] * gv + 0.5 * rho_snap * gv * gv;
-                    }
-                    // else: constraint is inactive, no contribution
-                }
-
-                val
-            };
-
-            // Minimise the augmented Lagrangian (unconstrained sub-problem)
-            let new_x = minimize_penalty_subproblem(
-                aug_lag,
-                &x,
-                2000,
-                self.options.optimality_tol,
-                self.options.eps,
-                &mut nfev_total,
-            );
-
-            x = new_x;
-
-            // Compute current violation
-            let cv = self.compute_violation(&x, eq_cons, ineq_cons);
-
-            // Check for convergence
-            if cv <= self.options.constraint_tol {
-                let fun = f(&x);
-                return Ok(AugLagResult {
-                    x: Array1::from_vec(x),
-                    fun,
-                    nit,
-                    nfev: nfev_total,
-                    success: true,
-                    message: "Converged: constraint violation below tolerance".to_string(),
-                    lambda_eq,
-                    lambda_ineq,
-                    rho,
-                    constraint_violation: cv,
-                });
-            }
-
-            // Determine whether to update multipliers or just increase penalty
-            let violation_improvement = if prev_violation.is_finite() && prev_violation > 1e-15 {
-                (prev_violation - cv) / prev_violation
-            } else {
-                0.0
-            };
-
-            if violation_improvement >= self.options.violation_reduction_threshold {
-                // Good progress: update multipliers (dual ascent step)
-                for (j, h) in eq_cons.iter().enumerate() {
-                    lambda_eq[j] += rho * h(&x);
-                }
-                for (i, g) in ineq_cons.iter().enumerate() {
-                    lambda_ineq[i] = (lambda_ineq[i] + rho * g(&x)).max(0.0);
-                }
-            } else {
-                // Poor progress: increase penalty to force constraint satisfaction
-                rho = (rho * self.options.rho_factor).min(self.options.rho_max);
-            }
-
-            prev_violation = cv;
+        fn values<C: Fn(&[f64]) -> f64>(
+            constraints: &[C],
+        ) -> Option<impl Fn(&ArrayView1<f64>) -> Array1<f64> + Clone + '_> {
+            (!constraints.is_empty()).then_some(move |x: &ArrayView1<f64>| {
+                let x = x.to_vec();
+                constraints.iter().map(|c| c(&x)).collect()
+            })
         }
-
-        // Max iterations reached
-        let cv = self.compute_violation(&x, eq_cons, ineq_cons);
-        let fun = f(&x);
-        let success = cv <= self.options.constraint_tol;
+        let options = &self.options;
+        let result = minimize_augmented_lagrangian(
+            |x: &ArrayView1<f64>| f(&x.to_vec()),
+            Array1::from(x0.to_vec()),
+            values(eq_cons),
+            values(ineq_cons),
+            Some(AugmentedLagrangianOptions {
+                max_iter: options.max_outer_iter,
+                constraint_tol: options.constraint_tol,
+                optimality_tol: options.optimality_tol,
+                initial_penalty: options.rho_init,
+                penalty_update_factor: options.rho_factor,
+                max_penalty: options.rho_max,
+                ..AugmentedLagrangianOptions::default()
+            }),
+        )?;
+        let multipliers = |l: Option<Array1<f64>>| l.map_or_else(Vec::new, |l| l.to_vec());
         Ok(AugLagResult {
-            x: Array1::from_vec(x),
-            fun,
-            nit,
-            nfev: nfev_total,
-            success,
-            message: if success {
-                "Converged".to_string()
-            } else {
-                format!(
-                    "Maximum outer iterations ({}) reached; cv={:.2e}",
-                    self.options.max_outer_iter, cv
-                )
-            },
-            lambda_eq,
-            lambda_ineq,
-            rho,
-            constraint_violation: cv,
+            x: result.x,
+            fun: result.fun,
+            nit: result.nit,
+            nfev: result.nfev,
+            success: result.success,
+            message: result.message,
+            lambda_eq: multipliers(result.lambda_eq),
+            lambda_ineq: multipliers(result.lambda_ineq),
+            rho: result.penalty,
+            constraint_violation: result.constraint_violation,
         })
     }
 }

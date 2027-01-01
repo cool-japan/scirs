@@ -110,11 +110,11 @@ impl LpInteriorPoint {
             }
 
             // ── Affine-scaling (predictor) step ───────────────────────────
-            let (dx_aff, dy_aff, ds_aff) = match solve_kkt_lp(a, &x, &s, &r_b, &r_c, n, m, 0.0, 0.0)
-            {
-                Ok(d) => d,
-                Err(_) => break,
-            };
+            let (dx_aff, dy_aff, ds_aff) =
+                match solve_kkt_lp(a, &x, &s, &r_b, &r_c, n, m, &vec![0.0; n]) {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
 
             // Step-length for predictor
             let alpha_aff = step_length(&x, &dx_aff, &s, &ds_aff, 1.0);
@@ -141,46 +141,28 @@ impl LpInteriorPoint {
             let sigma = sigma.clamp(self.mu_factor * 0.01, 1.0 - 1e-10);
 
             // ── Corrector step ────────────────────────────────────────────
-            let (dx, dy, ds) = match solve_kkt_lp(
-                a,
-                &x,
-                &s,
-                &r_b,
-                &r_c,
-                n,
-                m,
-                sigma * mu, // centering rhs
-                // Mehrotra correction: include ΔxaffΔsaff cross term
-                {
-                    // We borrow dx_aff / ds_aff values inline below
-                    0.0 // placeholder; correction applied inside
-                },
-            ) {
-                Ok(d) => d,
-                Err(_) => break,
+            // The products xᵢsᵢ shall become σμ, less what the predictor says the step adds to them.
+            // This belongs into the right-hand side; added to Δs afterwards it would spoil the
+            // dual constraints.
+            let target: Vec<f64> = dx_aff
+                .iter()
+                .zip(&ds_aff)
+                .map(|(dx, ds)| sigma * mu - dx * ds)
+                .collect();
+            let Ok((dx, dy, ds)) = solve_kkt_lp(a, &x, &s, &r_b, &r_c, n, m, &target) else {
+                break;
             };
-            // Apply Mehrotra cross-term correction to ds
-            // ds_i += (dx_aff_i * ds_aff_i - sigma * mu) / x_i  -- inline
-            let dx_final = dx;
-            let dy_final = dy;
-            let mut ds_final = ds;
-            for i in 0..n {
-                let correction = dx_aff[i] * ds_aff[i] - sigma * mu;
-                if x[i].abs() > 1e-14 {
-                    ds_final[i] -= correction / x[i];
-                }
-            }
 
             // ── Step-length with 0.99 fraction-to-boundary ───────────────
-            let alpha = step_length(&x, &dx_final, &s, &ds_final, 0.99);
+            let alpha = step_length(&x, &dx, &s, &ds, 0.99);
 
             // ── Update ────────────────────────────────────────────────────
             for i in 0..n {
-                x[i] += alpha * dx_final[i];
-                s[i] += alpha * ds_final[i];
+                x[i] += alpha * dx[i];
+                s[i] += alpha * ds[i];
             }
             for i in 0..m {
-                y[i] += alpha * dy_final[i];
+                y[i] += alpha * dy[i];
             }
         }
 
@@ -288,7 +270,7 @@ impl QpInteriorPoint {
             n_iter = iter + 1;
 
             // ── Residuals ────────────────────────────────────────────────
-            // Stationarity: Hx + c - Aᵀz = 0
+            // Stationarity: Hx + c + Aᵀz = 0
             let r_stat = qp_stationarity_residual(h, c, a, &x, &z, n);
             // Primal feasibility: Ax + s - b = 0
             let r_prim = qp_primal_residual(a, &x, &s, b, m);
@@ -305,14 +287,14 @@ impl QpInteriorPoint {
 
             // ── Newton direction ─────────────────────────────────────────
             // KKT system:
-            //  [ H    -Aᵀ    0  ] [dx]   [-r_stat       ]
+            //  [ H     Aᵀ    0  ] [dx]   [-r_stat       ]
             //  [ A     0     I  ] [dz] =  [-r_prim       ]
             //  [ 0     S     Z  ] [ds]    [-s ⊙ z + μe  ]
             // where S = diag(s), Z = diag(z)
             //
             // Reduce: ds = (μe - s⊙z - Z·r_prim_from_s) / s  — simplified
             // We use the condensed system after eliminating ds:
-            //   (H + AᵀΘA) dx - Aᵀdz_adj = rhs_x
+            //   (H + AᵀΘA) dx = rhs_x
             //   A dx + ... = rhs_z
 
             let theta: Vec<f64> = (0..m).map(|i| z[i] / s[i].max(1e-12)).collect();
@@ -433,8 +415,7 @@ fn solve_kkt_lp(
     r_c: &[f64],
     n: usize,
     m: usize,
-    sigma_mu: f64,
-    _mehrotra: f64,
+    target: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), OptimizeError> {
     // Condensed system: eliminate ds (ds = X⁻¹(σμe - Sx) - X⁻¹Ss·δs)
     // Standard condensed normal equations form:
@@ -459,7 +440,7 @@ fn solve_kkt_lp(
 
     // Condensed normal equations derivation (Nocedal & Wright §14.2, Mehrotra 1992):
     //
-    // KKT Newton system with centering parameter σμ:
+    // KKT Newton system; σμ stands for `target`, one value for each variable:
     //   Aᵀ Δy + Δs = -r_c             (dual row)
     //   A  Δx      = -r_b             (primal row)
     //   S  Δx + X Δs = σμe - XSe     (complementarity, S=diag(s), X=diag(x))
@@ -491,7 +472,7 @@ fn solve_kkt_lp(
     let rhs_y: Vec<f64> = (0..m)
         .map(|i| {
             let a_theta_rc: f64 = (0..n).map(|k| a[i][k] * theta[k] * r_c[k]).sum();
-            let a_s_inv_smu: f64 = (0..n).map(|k| a[i][k] / s[k].max(1e-14) * sigma_mu).sum();
+            let a_s_inv_smu: f64 = (0..n).map(|k| a[i][k] / s[k].max(1e-14) * target[k]).sum();
             // rhs_y = Ax - r_b - AΘr_c - A(σμ/s)e  (= b - AΘr_c - A(σμ/s)e)
             ax[i] - r_b[i] - a_theta_rc - a_s_inv_smu
         })
@@ -503,7 +484,7 @@ fn solve_kkt_lp(
     let dx: Vec<f64> = (0..n)
         .map(|k| {
             let at_dy: f64 = (0..m).map(|i| a[i][k] * dy[i]).sum();
-            theta[k] * at_dy + theta[k] * r_c[k] + sigma_mu / s[k].max(1e-14) - x[k]
+            theta[k] * at_dy + theta[k] * r_c[k] + target[k] / s[k].max(1e-14) - x[k]
         })
         .collect();
 
@@ -511,7 +492,7 @@ fn solve_kkt_lp(
     let ds: Vec<f64> = (0..n)
         .map(|k| {
             let xk = x[k].max(1e-14);
-            sigma_mu / xk - s[k] - (s[k] / xk) * dx[k]
+            target[k] / xk - s[k] - (s[k] / xk) * dx[k]
         })
         .collect();
 
@@ -534,7 +515,7 @@ fn qp_stationarity_residual(
                 .zip(z)
                 .map(|(row, &zi)| zi * row.get(j).copied().unwrap_or(0.0))
                 .sum();
-            hx_j + c[j] - at_z_j
+            hx_j + c[j] + at_z_j
         })
         .collect()
 }
@@ -668,11 +649,11 @@ mod tests {
         let b = vec![1.0];
         let res = solver.solve(&c, &a, &b, 2, 1);
         assert!(
-            res.converged || res.gap < 1e-4,
+            res.converged && res.gap < 1e-7,
             "LP should converge, gap={}",
             res.gap
         );
-        assert_abs_diff_eq!(res.objective, -1.0, epsilon = 1e-3);
+        assert_abs_diff_eq!(res.objective, -1.0, epsilon = 1e-6);
         // Constraint satisfied
         let ax = a[0][0] * res.x[0] + a[0][1] * res.x[1];
         assert_abs_diff_eq!(ax, 1.0, epsilon = 1e-3);
@@ -701,7 +682,7 @@ mod tests {
         let b = vec![2.0];
         let res = solver.solve(&c, &a, &b, 1, 1);
         assert!(
-            (res.objective - 2.0).abs() < 0.05 || !res.converged,
+            (res.objective - 2.0).abs() < 1e-6 && res.converged,
             "LP single var: obj={}, converged={}",
             res.objective,
             res.converged
@@ -722,8 +703,10 @@ mod tests {
         let b: Vec<f64> = vec![];
         let res = solver.solve(&h, &c, &a, &b, 2, 0);
         // With no constraints the interior point reduces to Newton on a QP
-        assert!(res.n_iter >= 1);
-        assert!(res.objective.is_finite());
+        assert!(res.converged);
+        assert_abs_diff_eq!(res.x[0], 1.0, epsilon = 1e-6);
+        assert_abs_diff_eq!(res.x[1], 1.0, epsilon = 1e-6);
+        assert_abs_diff_eq!(res.objective, -1.0, epsilon = 1e-6);
     }
 
     #[test]
@@ -736,12 +719,8 @@ mod tests {
         let a = vec![vec![1.0, 1.0]];
         let b = vec![1.0];
         let res = solver.solve(&h, &c, &a, &b, 2, 1);
-        assert!(res.n_iter >= 1);
-        assert!(
-            res.objective >= -1e-6,
-            "objective should be ≥ 0, got {}",
-            res.objective
-        );
+        assert!(res.converged);
+        assert_abs_diff_eq!(res.objective, 0.0, epsilon = 1e-6);
     }
 
     #[test]
@@ -750,11 +729,14 @@ mod tests {
         let h = vec![vec![2.0, 0.0], vec![0.0, 2.0]];
         let c = vec![-4.0, -2.0];
         // min x₀² + x₁² - 4x₀ - 2x₁  s.t. x₀ + x₁ ≤ 2
-        // Unconstrained min at (2, 1) which satisfies x₀+x₁=3 > 2, so active
+        // Unconstrained min at (2, 1) which has x₀+x₁=3 > 2, so active
         let a = vec![vec![1.0, 1.0]];
         let b = vec![2.0];
         let res = solver.solve(&h, &c, &a, &b, 2, 1);
-        assert!(res.objective.is_finite());
+        assert!(res.converged);
+        assert_abs_diff_eq!(res.x[0], 1.5, epsilon = 1e-6);
+        assert_abs_diff_eq!(res.x[1], 0.5, epsilon = 1e-6);
+        assert_abs_diff_eq!(res.objective, -4.5, epsilon = 1e-6);
         assert!(res.dual_gap >= 0.0);
     }
 

@@ -7,7 +7,13 @@
 //! - [`InequalityHandling`]: Interior point + trust region
 //! - [`FilterMethodTR`]: Filter-based trust region for nonlinear programming
 
+use super::augmented_lagrangian::{minimize_augmented_lagrangian, AugmentedLagrangianOptions};
+use super::interior_point::{finite_diff_gradient, InteriorPointOptions, InteriorPointSolver};
+use super::nlp::{Curvature, Function, Globalization, Program, SqpSettings};
 use crate::error::{OptimizeError, OptimizeResult};
+use crate::unconstrained::descent::Problem;
+use crate::unconstrained::{Method, Options};
+use scirs2_core::ndarray::{Array1, Array2, ArrayView1};
 
 // ---------------------------------------------------------------------------
 // Common result
@@ -42,6 +48,52 @@ pub struct TrustConstrResult {
     pub message: String,
 }
 
+fn gradient_of(
+    func: &impl Fn(&[f64]) -> f64,
+    x: &Array1<f64>,
+    eps: f64,
+) -> OptimizeResult<(Vec<f64>, usize)> {
+    let mut fun = |x: &ArrayView1<f64>| func(&x.to_vec());
+    let mut problem = Problem::new(&mut fun, None, None, None, eps);
+    let value = problem.value(x);
+    let gradient = problem.gradient(x, value)?.to_vec();
+    Ok((gradient, problem.nfev))
+}
+
+fn minimize_in_regions(
+    func: Function<'_>,
+    x0: &[f64],
+    equalities: &[Box<dyn Fn(&[f64]) -> f64>],
+    inequalities: &[Box<dyn Fn(&[f64]) -> f64>],
+    eps: f64,
+    settings: &SqpSettings,
+) -> OptimizeResult<TrustConstrResult> {
+    let solved = Program {
+        fun: func,
+        grad: None,
+        equalities: equalities.iter().map(|c| &**c as Function<'_>).collect(),
+        inequalities: inequalities.iter().map(|c| &**c as Function<'_>).collect(),
+        bounds: None,
+        eps,
+    }
+    .minimize(x0, settings)?;
+    let outcome = solved.outcome;
+    Ok(TrustConstrResult {
+        x: outcome.at.x.to_vec(),
+        fun: outcome.at.f,
+        grad: outcome.g.to_vec(),
+        constraint_violation: outcome.violation,
+        lambda_eq: solved.equalities,
+        lambda_ineq: solved.inequalities,
+        nit: outcome.nit,
+        nfev: solved.nfev,
+        njev: solved.ngev,
+        trust_radius: outcome.radius,
+        success: outcome.success,
+        message: outcome.message,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // TrustConstr
 // ---------------------------------------------------------------------------
@@ -51,9 +103,9 @@ pub struct TrustConstrResult {
 pub struct TrustConstrOptions {
     /// Initial trust region radius
     pub initial_radius: f64,
-    /// Minimum trust region radius
+    /// Minimum trust region radius (without effect: chosen by the solver)
     pub min_radius: f64,
-    /// Maximum trust region radius
+    /// Maximum trust region radius (without effect: chosen by the solver)
     pub max_radius: f64,
     /// Gradient norm convergence tolerance
     pub gtol: f64,
@@ -63,17 +115,17 @@ pub struct TrustConstrOptions {
     pub max_iter: usize,
     /// Finite-difference step for gradient computation
     pub fd_step: f64,
-    /// Acceptance threshold for trust region step
+    /// Acceptance threshold for trust region step (without effect: chosen by the solver)
     pub eta1: f64,
-    /// Good step threshold
+    /// Good step threshold (without effect: chosen by the solver)
     pub eta2: f64,
-    /// Trust radius increase factor
+    /// Trust radius increase factor (without effect: chosen by the solver)
     pub gamma_inc: f64,
-    /// Trust radius decrease factor
+    /// Trust radius decrease factor (without effect: chosen by the solver)
     pub gamma_dec: f64,
-    /// Penalty parameter for constraint handling
+    /// Penalty parameter for constraint handling (without effect: chosen by the solver)
     pub penalty: f64,
-    /// Penalty growth factor
+    /// Penalty growth factor (without effect: chosen by the solver)
     pub penalty_growth: f64,
 }
 
@@ -99,11 +151,9 @@ impl Default for TrustConstrOptions {
 
 /// SLSQP-like trust-region constrained optimizer.
 ///
-/// At each iteration, solves a quadratic programming subproblem within
-/// a trust region, using the projected conjugate gradient (PCG) method.
-///
-/// Handles both equality and inequality constraints. Inequality constraints
-/// are converted to equality via slack variables: g(x) <= 0 → g(x) + s = 0, s >= 0.
+/// At each iteration, solves a quadratic programming subproblem within a trust region, whose
+/// matrix is a symmetric rank-one approximation of the Hessian of the Lagrangian. The steps are
+/// judged by the exact penalty function `f + ν · violation`.
 pub struct TrustConstr {
     /// Algorithm options
     pub options: TrustConstrOptions,
@@ -142,313 +192,23 @@ impl TrustConstr {
     where
         F: Fn(&[f64]) -> f64,
     {
-        let n = x0.len();
-        let n_eq = eq_constraints.len();
-        let n_ineq = ineq_constraints.len();
-
-        if n == 0 {
-            return Err(OptimizeError::InvalidInput(
-                "Initial point must be non-empty".to_string(),
-            ));
-        }
-
-        // Augmented Lagrangian / projected Newton method.
-        //
-        // The augmented Lagrangian is:
-        //   L_ρ(x, λ, μ) = f(x) + λ^T c(x) + (ρ/2)||c(x)||^2
-        //                   + μ^T max(0, g(x)) + (ρ/2)||max(0,g(x))||^2
-        //
-        // Outer loop: update (λ, μ, ρ) via dual ascent.
-        // Inner loop: minimise L_ρ w.r.t. x using a trust-region Newton step
-        //             with finite-difference gradient and BFGS Hessian.
-        let h = self.options.fd_step;
-
-        let mut x = x0.to_vec();
-        let mut radius = self.options.initial_radius;
-        let mut penalty = self.options.penalty;
-        let mut lambda_eq = vec![0.0f64; n_eq];
-        let mut lambda_ineq = vec![0.0f64; n_ineq];
-        let mut nfev = 0usize;
-        let mut njev = 0usize;
-
-        // Augmented Lagrangian value at x
-        let aug_lag =
-            |xv: &[f64], lam_eq: &[f64], lam_ineq: &[f64], rho: f64, nfev: &mut usize| -> f64 {
-                let fv = func(xv);
-                *nfev += 1;
-                let mut val = fv;
-                for (i, c) in eq_constraints.iter().enumerate() {
-                    let cv = c(xv);
-                    *nfev += 1;
-                    val += lam_eq[i] * cv + 0.5 * rho * cv * cv;
-                }
-                for (j, g) in ineq_constraints.iter().enumerate() {
-                    let gv = g(xv);
-                    *nfev += 1;
-                    // Shifted constraint: σ_j = g_j(x) + λ_j/ρ; active when σ_j > 0
-                    let sigma = gv + lam_ineq[j] / rho;
-                    if sigma > 0.0 {
-                        val += lam_ineq[j] * gv + 0.5 * rho * gv * gv;
-                    } else {
-                        // Inactive — subtract contribution already counted
-                        val -= lam_ineq[j] * lam_ineq[j] / (2.0 * rho);
-                    }
-                }
-                val
-            };
-
-        // BFGS Hessian approximation (identity initially)
-        let mut bfgs_h: Vec<Vec<f64>> = (0..n)
-            .map(|i| {
-                let mut row = vec![0.0f64; n];
-                row[i] = 1.0;
-                row
-            })
-            .collect();
-        let mut prev_x: Option<Vec<f64>> = None;
-        let mut prev_grad: Option<Vec<f64>> = None;
-
-        // Finite-difference gradient of the augmented Lagrangian
-        let aug_lag_grad = |xv: &[f64],
-                            lam_eq: &[f64],
-                            lam_ineq: &[f64],
-                            rho: f64,
-                            nfev: &mut usize,
-                            njev: &mut usize|
-         -> Vec<f64> {
-            *njev += 1;
-            let f0 = aug_lag(xv, lam_eq, lam_ineq, rho, nfev);
-            let mut g = vec![0.0f64; n];
-            let mut xp = xv.to_vec();
-            for i in 0..n {
-                xp[i] = xv[i] + h;
-                g[i] = (aug_lag(&xp, lam_eq, lam_ineq, rho, nfev) - f0) / h;
-                xp[i] = xv[i];
-            }
-            g
-        };
-
-        let mut total_iter = 0usize;
-        // Number of outer AL iterations
-        let outer_iters = 30usize;
-        let inner_iters = (self.options.max_iter / outer_iters).max(10);
-
-        for _outer in 0..outer_iters {
-            // ---- Inner loop: trust-region Newton minimisation of L_ρ ----
-            let mut f_cur = aug_lag(&x, &lambda_eq, &lambda_ineq, penalty, &mut nfev);
-
-            for _inner in 0..inner_iters {
-                total_iter += 1;
-
-                let grad =
-                    aug_lag_grad(&x, &lambda_eq, &lambda_ineq, penalty, &mut nfev, &mut njev);
-                let gnorm: f64 = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-
-                // BFGS Hessian update
-                if let (Some(ref px), Some(ref pg)) = (&prev_x, &prev_grad) {
-                    let s: Vec<f64> = x.iter().zip(px.iter()).map(|(xi, pxi)| xi - pxi).collect();
-                    let y: Vec<f64> = grad
-                        .iter()
-                        .zip(pg.iter())
-                        .map(|(gi, pgi)| gi - pgi)
-                        .collect();
-                    let sy: f64 = s.iter().zip(y.iter()).map(|(si, yi)| si * yi).sum();
-                    let hs: Vec<f64> = (0..n)
-                        .map(|i| {
-                            bfgs_h[i]
-                                .iter()
-                                .zip(s.iter())
-                                .map(|(hi, si)| hi * si)
-                                .sum::<f64>()
-                        })
-                        .collect();
-                    let sths: f64 = s.iter().zip(hs.iter()).map(|(si, hsi)| si * hsi).sum();
-                    let sy_damp = sy.max(0.2 * sths);
-                    if sy_damp.abs() > 1e-10 && sths.abs() > 1e-10 {
-                        for i in 0..n {
-                            for j in 0..n {
-                                bfgs_h[i][j] += y[i] * y[j] / sy_damp - hs[i] * hs[j] / sths;
-                            }
-                        }
-                    }
-                }
-                prev_x = Some(x.clone());
-                prev_grad = Some(grad.clone());
-
-                if gnorm < self.options.gtol {
-                    break;
-                }
-
-                // Compute Newton step d = -B^{-1} grad using Gaussian elimination
-                let d = {
-                    let mut a: Vec<Vec<f64>> = bfgs_h.iter().map(|row| row.to_vec()).collect();
-                    let mut b: Vec<f64> = grad.iter().map(|&gi| -gi).collect();
-                    for i in 0..n {
-                        a[i][i] += 1e-6;
-                    }
-                    tc_gaussian_elim(&mut a, &mut b, n)
-                        .unwrap_or_else(|| grad.iter().map(|&gi| -gi * 0.01).collect())
-                };
-
-                // Clamp to trust radius
-                let d_norm: f64 = d.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let scale = if d_norm > radius {
-                    radius / d_norm
-                } else {
-                    1.0
-                };
-                let d_scaled: Vec<f64> = d.iter().map(|&v| v * scale).collect();
-
-                // Accept/reject via trust region ratio
-                let x_trial: Vec<f64> = x
-                    .iter()
-                    .zip(d_scaled.iter())
-                    .map(|(xi, di)| xi + di)
-                    .collect();
-                let f_trial = aug_lag(&x_trial, &lambda_eq, &lambda_ineq, penalty, &mut nfev);
-
-                let actual_red = f_cur - f_trial;
-                let pred_red: f64 = grad
-                    .iter()
-                    .zip(d_scaled.iter())
-                    .map(|(gi, di)| -gi * di)
-                    .sum::<f64>();
-
-                let rho = if pred_red > 1e-14 {
-                    actual_red / pred_red
-                } else if actual_red > 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-
-                if rho < self.options.eta1 {
-                    radius = (radius * self.options.gamma_dec).max(self.options.min_radius);
-                } else {
-                    x = x_trial;
-                    f_cur = f_trial;
-                    if rho > self.options.eta2 {
-                        radius = (radius * self.options.gamma_inc).min(self.options.max_radius);
-                    }
-                }
-
-                if radius < self.options.min_radius {
-                    break;
-                }
-            }
-
-            // ---- Outer loop: check convergence and update multipliers ----
-            let mut cv_eq_sum = 0.0f64;
-            for c in eq_constraints.iter() {
-                cv_eq_sum += c(&x).abs();
-                nfev += 1;
-            }
-            let mut cv_ineq_sum = 0.0f64;
-            for g in ineq_constraints.iter() {
-                let gv = g(&x);
-                nfev += 1;
-                cv_ineq_sum += gv.max(0.0);
-            }
-            let cv_sum = cv_eq_sum + cv_ineq_sum;
-
-            // Check full convergence
-            let grad_final =
-                aug_lag_grad(&x, &lambda_eq, &lambda_ineq, penalty, &mut nfev, &mut njev);
-            let gnorm_final: f64 = grad_final.iter().map(|g| g * g).sum::<f64>().sqrt();
-
-            if gnorm_final < self.options.gtol && cv_sum < self.options.ctol {
-                let final_f = func(&x);
-                nfev += 1;
-                return Ok(TrustConstrResult {
-                    x: x.clone(),
-                    fun: final_f,
-                    grad: grad_final,
-                    constraint_violation: cv_sum,
-                    lambda_eq,
-                    lambda_ineq,
-                    nit: total_iter,
-                    nfev,
-                    njev,
-                    trust_radius: radius,
-                    success: true,
-                    message: "Optimization converged".to_string(),
-                });
-            }
-
-            // Dual ascent update for equality multipliers: λ += ρ * c(x)
-            for (i, c) in eq_constraints.iter().enumerate() {
-                let cv = c(&x);
-                nfev += 1;
-                lambda_eq[i] += penalty * cv;
-            }
-            // Dual ascent update for inequality multipliers (projected): μ = max(0, μ + ρ*g)
-            for (j, g) in ineq_constraints.iter().enumerate() {
-                let gv = g(&x);
-                nfev += 1;
-                lambda_ineq[j] = (lambda_ineq[j] + penalty * gv).max(0.0);
-            }
-
-            // Increase penalty if constraint violation is large
-            if cv_sum > self.options.ctol * 10.0 {
-                penalty = (penalty * self.options.penalty_growth).min(1e8);
-                // Reset trust radius when penalty changes to encourage
-                // larger steps in the new landscape
-                radius = self.options.initial_radius;
-                // Reset BFGS approximation
-                bfgs_h = (0..n)
-                    .map(|i| {
-                        let mut row = vec![0.0f64; n];
-                        row[i] = 1.0;
-                        row
-                    })
-                    .collect();
-                prev_x = None;
-                prev_grad = None;
-            }
-        }
-
-        let x_final = x;
-        let f_final = func(&x_final);
-        nfev += 1;
-
-        let mut cv_final = 0.0f64;
-        for c in eq_constraints {
-            cv_final += c(&x_final).abs();
-            nfev += 1;
-        }
-        for g in ineq_constraints {
-            cv_final += g(&x_final).max(0.0);
-            nfev += 1;
-        }
-
-        let grad_final: Vec<f64> = {
-            let mut g = vec![0.0f64; n];
-            let f0 = func(&x_final);
-            nfev += 1;
-            for i in 0..n {
-                let mut xf = x_final.clone();
-                xf[i] += h;
-                g[i] = (func(&xf) - f0) / h;
-                nfev += 1;
-                njev += 1;
-            }
-            g
-        };
-
-        Ok(TrustConstrResult {
-            x: x_final,
-            fun: f_final,
-            grad: grad_final,
-            constraint_violation: cv_final,
-            lambda_eq,
-            lambda_ineq,
-            nit: total_iter,
-            nfev,
-            njev,
-            trust_radius: radius,
-            success: cv_final < self.options.ctol * 100.0,
-            message: "Maximum iterations reached".to_string(),
-        })
+        let options = &self.options;
+        minimize_in_regions(
+            &func,
+            x0,
+            eq_constraints,
+            ineq_constraints,
+            options.fd_step,
+            &SqpSettings {
+                max_iter: options.max_iter,
+                ftol: options.gtol,
+                gtol: options.gtol,
+                ctol: options.ctol,
+                globalization: Globalization::TrustRegion,
+                curvature: Curvature::Sr1,
+                radius: options.initial_radius,
+            },
+        )
     }
 }
 
@@ -723,7 +483,7 @@ impl Default for EqualityConstrainedOptions {
 /// Via the augmented Lagrangian:
 /// L_ρ(x, λ) = f(x) + λ^T c(x) + (ρ/2) ||c(x)||²
 ///
-/// Inner minimization uses trust-region gradient descent on L_ρ.
+/// Inner minimization uses a trust-region method on L_ρ.
 /// Outer loop updates multipliers: λ += ρ c(x*).
 pub struct EqualityConstrained {
     /// Algorithm options
@@ -754,155 +514,51 @@ impl EqualityConstrained {
     where
         F: Fn(&[f64]) -> f64,
     {
-        let n = x0.len();
-        let n_eq = constraints.len();
-        let h = self.options.h;
-
-        if n == 0 {
+        if x0.is_empty() {
             return Err(OptimizeError::InvalidInput(
                 "Initial point must be non-empty".to_string(),
             ));
         }
-
-        let mut x = x0.to_vec();
-        let mut lambda = vec![0.0f64; n_eq];
-        let mut rho = self.options.rho;
-        let mut radius = self.options.radius;
-        let mut nfev = 0usize;
-        let mut njev = 0usize;
-        let mut total_iter = 0usize;
-
-        // Augmented Lagrangian: L_ρ(x) = f(x) + Σ λ_i c_i(x) + (ρ/2) Σ c_i(x)²
-        let aug_lag = |x: &[f64], lambda: &[f64], rho: f64, nfev: &mut usize| -> f64 {
-            let f = func(x);
-            *nfev += 1;
-            let mut pen = 0.0f64;
-            for (i, c) in constraints.iter().enumerate() {
-                let cv = c(x);
-                *nfev += 1;
-                pen += lambda[i] * cv + 0.5 * rho * cv * cv;
-            }
-            f + pen
+        let options = &self.options;
+        let values = |x: &ArrayView1<f64>| -> Array1<f64> {
+            let x = x.to_vec();
+            constraints.iter().map(|c| c(&x)).collect()
         };
-
-        for _outer in 0..self.options.max_outer {
-            // Inner loop: minimize L_ρ(x, λ) w.r.t. x using trust-region gradient descent
-            for _inner in 0..self.options.max_inner {
-                total_iter += 1;
-
-                let f_cur = aug_lag(&x, &lambda, rho, &mut nfev);
-
-                // Gradient of augmented Lagrangian
-                let mut grad = vec![0.0f64; n];
-                for i in 0..n {
-                    let mut xf = x.clone();
-                    xf[i] += h;
-                    grad[i] = (aug_lag(&xf, &lambda, rho, &mut nfev) - f_cur) / h;
-                    njev += 1;
-                }
-
-                let gnorm: f64 = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-                if gnorm < self.options.inner_tol {
-                    break;
-                }
-
-                // Cauchy step
-                let step = (radius / gnorm).min(radius);
-                let mut x_trial = vec![0.0f64; n];
-                for i in 0..n {
-                    x_trial[i] = x[i] - step * grad[i];
-                }
-
-                let f_trial = aug_lag(&x_trial, &lambda, rho, &mut nfev);
-
-                // Simple acceptance
-                if f_trial < f_cur {
-                    let improvement = f_cur - f_trial;
-                    x = x_trial;
-                    if improvement > 0.5 * step * gnorm {
-                        radius = (radius * 2.0).min(10.0);
-                    }
-                } else {
-                    radius *= 0.5;
-                    if radius < 1e-12 {
-                        break;
-                    }
-                }
-            }
-
-            // Check constraint violation
-            let mut cv_norm = 0.0f64;
-            let mut cv_vec = vec![0.0f64; n_eq];
-            for (i, c) in constraints.iter().enumerate() {
-                cv_vec[i] = c(&x);
-                nfev += 1;
-                cv_norm += cv_vec[i] * cv_vec[i];
-            }
-            cv_norm = cv_norm.sqrt();
-
-            if cv_norm < self.options.outer_tol {
-                let f_final = func(&x);
-                nfev += 1;
-
-                // Compute gradient of objective at solution
-                let mut grad_f = vec![0.0f64; n];
-                for i in 0..n {
-                    let mut xf = x.clone();
-                    xf[i] += h;
-                    grad_f[i] = (func(&xf) - f_final) / h;
-                    nfev += 1;
-                    njev += 1;
-                }
-
-                return Ok(TrustConstrResult {
-                    x,
-                    fun: f_final,
-                    grad: grad_f,
-                    constraint_violation: cv_norm,
-                    lambda_eq: lambda,
-                    lambda_ineq: vec![],
-                    nit: total_iter,
-                    nfev,
-                    njev,
-                    trust_radius: radius,
-                    success: true,
-                    message: "Equality-constrained TR converged".to_string(),
-                });
-            }
-
-            // Multiplier update: λ += ρ c(x)
-            for i in 0..n_eq {
-                lambda[i] += rho * cv_vec[i];
-            }
-
-            // Penalty update
-            rho = (rho * self.options.rho_growth).min(self.options.max_rho);
-        }
-
-        let f_final = func(&x);
-        nfev += 1;
-        let cv_final: f64 = constraints
-            .iter()
-            .map(|c| {
-                nfev += 1;
-                c(&x).powi(2)
-            })
-            .sum::<f64>()
-            .sqrt();
-
+        let result = minimize_augmented_lagrangian(
+            |x: &ArrayView1<f64>| func(&x.to_vec()),
+            Array1::from(x0.to_vec()),
+            (!constraints.is_empty()).then_some(values),
+            None::<fn(&ArrayView1<f64>) -> Array1<f64>>,
+            Some(AugmentedLagrangianOptions {
+                max_iter: options.max_outer,
+                constraint_tol: options.outer_tol,
+                optimality_tol: options.inner_tol,
+                initial_penalty: options.rho,
+                penalty_update_factor: options.rho_growth,
+                max_penalty: options.max_rho,
+                unconstrained_method: Method::TrustExact,
+                unconstrained_options: Options {
+                    max_iter: options.max_inner,
+                    trust_radius: Some(options.radius),
+                    ..Options::default()
+                },
+                ..AugmentedLagrangianOptions::default()
+            }),
+        )?;
+        let (grad, nfev) = gradient_of(&func, &result.x, options.h)?;
         Ok(TrustConstrResult {
-            x,
-            fun: f_final,
-            grad: vec![0.0f64; n],
-            constraint_violation: cv_final,
-            lambda_eq: lambda,
+            grad,
+            x: result.x.to_vec(),
+            fun: result.fun,
+            constraint_violation: result.constraint_violation,
+            lambda_eq: result.lambda_eq.map_or_else(Vec::new, |l| l.to_vec()),
             lambda_ineq: vec![],
-            nit: total_iter,
-            nfev,
-            njev,
-            trust_radius: radius,
-            success: cv_final < self.options.outer_tol * 100.0,
-            message: "Maximum outer iterations reached".to_string(),
+            nit: result.nit,
+            nfev: result.nfev + nfev,
+            njev: 1,
+            trust_radius: options.radius,
+            success: result.success,
+            message: result.message,
         })
     }
 }
@@ -924,7 +580,7 @@ pub struct InequalityHandlingOptions {
     pub tol: f64,
     /// Maximum iterations
     pub max_iter: usize,
-    /// Trust region radius
+    /// Trust region radius (without effect: chosen by the solver)
     pub radius: f64,
     /// Finite-difference step
     pub h: f64,
@@ -952,7 +608,7 @@ impl Default for InequalityHandlingOptions {
 /// min  f(x) - μ Σ log(s_j)
 /// s.t. g_j(x) + s_j = 0  (equality after introducing slacks)
 ///
-/// Trust-region step is taken in (x, s) space.
+/// The steps in (x, s) space are shortened until a penalty function decreases.
 pub struct InequalityHandling {
     /// Algorithm options
     pub options: InequalityHandlingOptions,
@@ -982,148 +638,66 @@ impl InequalityHandling {
     where
         F: Fn(&[f64]) -> f64,
     {
-        let n = x0.len();
-        let n_ineq = ineq_constraints.len();
-        let h = self.options.h;
-
-        if n == 0 {
+        if x0.is_empty() {
             return Err(OptimizeError::InvalidInput(
                 "Initial point must be non-empty".to_string(),
             ));
         }
-
-        // Augmented vector [x, s] where s_j = -g_j(x) + small positive margin
-        let n_aug = n + n_ineq;
-        let mut z = vec![0.0f64; n_aug];
-        for i in 0..n {
-            z[i] = x0[i];
-        }
-        // Initialize slacks
-        for j in 0..n_ineq {
-            let gj = (ineq_constraints[j])(&z[0..n]);
-            z[n + j] = (-gj + 1e-4).max(1e-8);
-        }
-
-        let mut mu = self.options.mu;
-        let mut radius = self.options.radius;
-        let mut nfev = 0usize;
-        let mut njev = 0usize;
-        let mut total_iter = 0usize;
-
-        // Barrier function: f(x) - μ Σ log(s_j) + penalty Σ (g_j(x) + s_j)^2
-        let barrier = |z: &[f64], mu: f64, nfev: &mut usize| -> f64 {
-            let x = &z[0..n];
-            let s = &z[n..n_aug];
-            let f = func(x);
-            *nfev += 1;
-            let mut barrier_val = 0.0f64;
-            let mut pen = 0.0f64;
-            for (j, g) in ineq_constraints.iter().enumerate() {
-                let gj = g(x);
-                *nfev += 1;
-                if s[j] > 0.0 {
-                    barrier_val -= mu * s[j].ln();
-                } else {
-                    barrier_val += 1e10; // infeasible
-                }
-                // Penalty for g_j(x) + s_j ≠ 0
-                pen += (gj + s[j]).powi(2);
-            }
-            f + barrier_val + 1000.0 * mu * pen
+        let options = &self.options;
+        let m = ineq_constraints.len();
+        let interior = InteriorPointOptions {
+            max_iter: options.max_iter,
+            tol: options.tol,
+            feas_tol: options.tol,
+            initial_barrier: options.mu,
+            barrier_reduction: options.mu_reduce,
+            min_barrier: options.min_mu,
+            ..InteriorPointOptions::default()
         };
-
-        while mu >= self.options.min_mu {
-            let mut f_cur = barrier(&z, mu, &mut nfev);
-
-            for _inner in 0..self.options.max_iter / 10 {
-                total_iter += 1;
-
-                // Gradient of barrier
-                let mut grad = vec![0.0f64; n_aug];
-                for i in 0..n_aug {
-                    let mut zf = z.clone();
-                    zf[i] += h;
-                    // Protect slacks from going negative in FD
-                    if i >= n && zf[i] <= 0.0 {
-                        grad[i] = 1e10;
-                        continue;
-                    }
-                    grad[i] = (barrier(&zf, mu, &mut nfev) - f_cur) / h;
-                    njev += 1;
-                }
-
-                let gnorm: f64 = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-                if gnorm < self.options.tol {
-                    break;
-                }
-
-                // Trust region step
-                let step = (radius / gnorm).min(1.0);
-                let mut z_trial = vec![0.0f64; n_aug];
-                for i in 0..n_aug {
-                    z_trial[i] = z[i] - step * grad[i];
-                }
-                // Ensure slacks > 0
-                for j in 0..n_ineq {
-                    if z_trial[n + j] <= 0.0 {
-                        z_trial[n + j] = 1e-10;
-                    }
-                }
-
-                let f_trial = barrier(&z_trial, mu, &mut nfev);
-
-                if f_trial < f_cur {
-                    z = z_trial;
-                    f_cur = f_trial;
-                    radius = (radius * 1.5).min(10.0);
-                } else {
-                    radius *= 0.5;
-                    if radius < 1e-12 {
-                        break;
-                    }
-                }
+        let step = if options.h > 0.0 { options.h } else { 1e-7 };
+        let mut fun = |x: &ArrayView1<f64>| func(&x.to_vec());
+        let mut same = |x: &ArrayView1<f64>| func(&x.to_vec());
+        let mut grad = |x: &ArrayView1<f64>| finite_diff_gradient(&mut same, x, step);
+        let mut con = |x: &ArrayView1<f64>| -> Array1<f64> {
+            let x = x.to_vec();
+            ineq_constraints.iter().map(|g| g(&x)).collect()
+        };
+        let mut jac = |x: &ArrayView1<f64>| -> Array2<f64> {
+            let mut rows = Array2::zeros((m, x.len()));
+            for (i, g) in ineq_constraints.iter().enumerate() {
+                let mut g = |x: &ArrayView1<f64>| g(&x.to_vec());
+                rows.row_mut(i)
+                    .assign(&finite_diff_gradient(&mut g, x, step));
             }
-
-            mu *= self.options.mu_reduce;
-        }
-
-        let x_final = z[0..n].to_vec();
-        let f_final = func(&x_final);
-        nfev += 1;
-
-        let mut cv_final = 0.0f64;
-        for g in ineq_constraints {
-            let gv = g(&x_final);
-            nfev += 1;
-            if gv > 0.0 {
-                cv_final += gv;
-            }
-        }
-
-        let mut grad_f = vec![0.0f64; n];
-        let f0 = func(&x_final);
-        nfev += 1;
-        for i in 0..n {
-            let mut xf = x_final.clone();
-            xf[i] += h;
-            grad_f[i] = (func(&xf) - f0) / h;
-            nfev += 1;
-            njev += 1;
-        }
-
+            rows
+        };
+        let x0 = Array1::from(x0.to_vec());
+        let result = InteriorPointSolver::new(x0.len(), 0, m, &interior).solve(
+            &mut fun,
+            &mut grad,
+            None,
+            None,
+            (m > 0).then_some(&mut con),
+            (m > 0).then_some(&mut jac),
+            &x0,
+        )?;
+        let x = result.x.to_vec();
+        let (grad, nfev) = gradient_of(&func, &result.x, step)?;
         Ok(TrustConstrResult {
-            x: x_final,
-            fun: f_final,
-            grad: grad_f,
-            constraint_violation: cv_final,
+            fun: result.fun,
+            grad,
+            constraint_violation: ineq_constraints
+                .iter()
+                .fold(0.0, |worst: f64, g| worst.max(g(&x))),
+            x,
             lambda_eq: vec![],
-            lambda_ineq: z[n..n_aug].to_vec(),
-            nit: total_iter,
-            nfev,
-            njev,
-            trust_radius: radius,
-            success: cv_final < self.options.tol * 100.0,
-            message: "Interior-point TR optimization completed".to_string(),
+            lambda_ineq: result.lambda_ineq.map_or_else(Vec::new, |l| l.to_vec()),
+            nit: result.nit,
+            nfev: result.nfev + nfev,
+            njev: result.nit + 1,
+            trust_radius: options.radius,
+            success: result.success,
+            message: result.message,
         })
     }
 }
@@ -1137,15 +711,15 @@ impl InequalityHandling {
 pub struct FilterMethodTROptions {
     /// Initial trust region radius
     pub initial_radius: f64,
-    /// Minimum trust region radius
+    /// Minimum trust region radius (without effect: chosen by the solver)
     pub min_radius: f64,
-    /// Maximum trust region radius
+    /// Maximum trust region radius (without effect: chosen by the solver)
     pub max_radius: f64,
-    /// Filter envelope parameter γ_f
+    /// Filter envelope parameter γ_f (without effect: chosen by the solver)
     pub gamma_f: f64,
-    /// Filter envelope parameter γ_theta
+    /// Filter envelope parameter γ_theta (without effect: chosen by the solver)
     pub gamma_theta: f64,
-    /// Acceptance threshold ρ_min
+    /// Acceptance threshold ρ_min (without effect: chosen by the solver)
     pub eta1: f64,
     /// Maximum iterations
     pub max_iter: usize,
@@ -1171,28 +745,11 @@ impl Default for FilterMethodTROptions {
     }
 }
 
-/// A filter entry (f_val, theta) representing a dominated pair
-#[derive(Debug, Clone)]
-struct FilterEntry {
-    f_val: f64,
-    theta: f64,
-}
-
-impl FilterEntry {
-    /// Check if (f, theta) is dominated by this entry
-    fn dominates(&self, f: f64, theta: f64, gamma_f: f64, gamma_theta: f64) -> bool {
-        self.f_val - gamma_f * self.theta <= f && self.theta * (1.0 - gamma_theta) <= theta
-    }
-}
-
 /// Filter-based trust region method for nonlinear programming.
 ///
-/// Uses a filter to accept/reject trial steps: a step is acceptable if it
-/// improves either the objective value or the constraint violation compared
-/// to all current filter entries.
-///
-/// The filter {(f_k, θ_k)} records (objective, violation) pairs at accepted
-/// iterates. A trial point (f, θ) passes the filter if it is not dominated.
+/// The steps are judged as in [`TrustConstr`], by the exact penalty function
+/// `f(x) + ν Σ max(0, h_i(x))` and not by a filter of pairs (objective, violation). Both lead to
+/// the same minima; `gamma_f`, `gamma_theta` and the other details of a filter have no effect.
 pub struct FilterMethodTR {
     /// Algorithm options
     pub options: FilterMethodTROptions,
@@ -1228,160 +785,23 @@ impl FilterMethodTR {
     where
         F: Fn(&[f64]) -> f64,
     {
-        let n = x0.len();
-        let h = self.options.h;
-
-        if n == 0 {
-            return Err(OptimizeError::InvalidInput(
-                "Initial point must be non-empty".to_string(),
-            ));
-        }
-
-        let mut x = x0.to_vec();
-        let mut radius = self.options.initial_radius;
-        let mut nfev = 0usize;
-        let mut njev = 0usize;
-
-        // Constraint violation measure θ(x) = Σ max(0, h_i(x))
-        let theta = |x: &[f64], nfev: &mut usize| -> f64 {
-            constraints
-                .iter()
-                .map(|c| {
-                    *nfev += 1;
-                    c(x).max(0.0)
-                })
-                .sum()
-        };
-
-        let f0 = func(&x);
-        nfev += 1;
-        let theta0 = theta(&x, &mut nfev);
-
-        // Initialize filter with (f, theta) at x0
-        let mut filter: Vec<FilterEntry> = vec![FilterEntry {
-            f_val: f0,
-            theta: theta0,
-        }];
-
-        let is_filter_acceptable = |f: f64, th: f64, filter: &[FilterEntry]| -> bool {
-            for entry in filter {
-                if entry.dominates(f, th, self.options.gamma_f, self.options.gamma_theta) {
-                    return false;
-                }
-            }
-            true
-        };
-
-        let mut f_cur = f0;
-
-        for iter in 0..self.options.max_iter {
-            // Compute gradient of objective
-            let mut grad = vec![0.0f64; n];
-            for i in 0..n {
-                let mut xf = x.clone();
-                xf[i] += h;
-                grad[i] = (func(&xf) - f_cur) / h;
-                nfev += 1;
-                njev += 1;
-            }
-
-            let gnorm: f64 = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-            let theta_cur = theta(&x, &mut nfev);
-
-            if gnorm < self.options.tol && theta_cur < self.options.tol {
-                let mut grad_f = vec![0.0f64; n];
-                let f0c = func(&x);
-                nfev += 1;
-                for i in 0..n {
-                    let mut xf = x.clone();
-                    xf[i] += h;
-                    grad_f[i] = (func(&xf) - f0c) / h;
-                    nfev += 1;
-                }
-                return Ok(TrustConstrResult {
-                    x,
-                    fun: f_cur,
-                    grad: grad_f,
-                    constraint_violation: theta_cur,
-                    lambda_eq: vec![],
-                    lambda_ineq: vec![],
-                    nit: iter + 1,
-                    nfev,
-                    njev,
-                    trust_radius: radius,
-                    success: true,
-                    message: "Filter-TR converged".to_string(),
-                });
-            }
-
-            // Compute trial step (Cauchy point)
-            let step_len = (radius / gnorm).min(radius);
-            let mut x_trial = vec![0.0f64; n];
-            for i in 0..n {
-                x_trial[i] = x[i] - step_len * grad[i];
-            }
-
-            let f_trial = func(&x_trial);
-            nfev += 1;
-            let theta_trial = theta(&x_trial, &mut nfev);
-
-            // Compute actual reduction ratio (for f-type steps only)
-            let actual_red = f_cur - f_trial;
-            let predicted_red = step_len * gnorm;
-            let rho = if predicted_red.abs() > 1e-14 {
-                actual_red / predicted_red
-            } else {
-                0.0
-            };
-
-            // Filter acceptance
-            let accepted = is_filter_acceptable(f_trial, theta_trial, &filter);
-
-            if accepted && (rho > self.options.eta1 || theta_trial < theta_cur * 0.9) {
-                // Accept step
-                x = x_trial;
-                f_cur = f_trial;
-
-                // Add current point to filter (remove dominated entries first)
-                filter.retain(|e| {
-                    !(e.f_val >= f_cur && e.theta >= theta_trial * (1.0 - self.options.gamma_theta))
-                });
-                filter.push(FilterEntry {
-                    f_val: f_cur,
-                    theta: theta_trial,
-                });
-
-                // Expand trust region
-                if rho > 0.75 {
-                    radius =
-                        (radius * self.options.initial_radius.sqrt()).min(self.options.max_radius);
-                }
-            } else {
-                // Reject step; contract trust region
-                radius = (radius * 0.25).max(self.options.min_radius);
-            }
-
-            if radius < self.options.min_radius {
-                break;
-            }
-        }
-
-        let theta_final = theta(&x, &mut nfev);
-
-        Ok(TrustConstrResult {
-            x,
-            fun: f_cur,
-            grad: vec![0.0f64; n],
-            constraint_violation: theta_final,
-            lambda_eq: vec![],
-            lambda_ineq: vec![],
-            nit: self.options.max_iter,
-            nfev,
-            njev,
-            trust_radius: radius,
-            success: theta_final < self.options.tol * 100.0,
-            message: "Filter-TR: maximum iterations reached".to_string(),
-        })
+        let options = &self.options;
+        minimize_in_regions(
+            &func,
+            x0,
+            &[],
+            constraints,
+            options.h,
+            &SqpSettings {
+                max_iter: options.max_iter,
+                ftol: options.tol,
+                gtol: options.tol,
+                ctol: options.tol,
+                globalization: Globalization::TrustRegion,
+                curvature: Curvature::Bfgs,
+                radius: options.initial_radius,
+            },
+        )
     }
 }
 
@@ -1403,7 +823,7 @@ mod tests {
         let result = tc
             .minimize(rosenbrock, &[0.0, 0.0], &[], &[])
             .expect("failed to create result");
-        assert!(result.fun < 1.0, "Expected fun < 1.0, got {}", result.fun);
+        assert!(result.success && result.fun < 1e-10, "{result:?}");
     }
 
     #[test]
@@ -1420,10 +840,11 @@ mod tests {
             .minimize(func, &[0.5, 0.5], &eq_c, &[])
             .expect("failed to create result");
         assert!(
-            result.constraint_violation < 0.5,
-            "cv = {}",
-            result.constraint_violation
+            result.success && result.constraint_violation < 1e-8,
+            "{result:?}"
         );
+        assert!((result.x[0] - 1.5).abs() < 1e-6, "{result:?}");
+        assert!((result.lambda_eq[0] - 1.0).abs() < 1e-5, "{result:?}");
     }
 
     #[test]
@@ -1439,7 +860,11 @@ mod tests {
         let result = tc
             .minimize(func, &[0.25, 0.25], &[], &ineq_c)
             .expect("failed to create result");
-        assert!(result.fun < 1.0, "Expected fun < 1.0, got {}", result.fun);
+        assert!(
+            result.success && (result.fun - 0.5).abs() < 1e-7,
+            "{result:?}"
+        );
+        assert!((result.lambda_ineq[0] - 1.0).abs() < 1e-5, "{result:?}");
     }
 
     #[test]
@@ -1472,7 +897,10 @@ mod tests {
             .minimize(func, &[0.5, 0.5], &constraints)
             .expect("failed to create result");
         // Optimal at x = (0.5, 0.5), f = 0.5
-        assert!(result.fun < 0.6, "Expected fun < 0.6, got {}", result.fun);
+        assert!(
+            result.success && (result.fun - 0.5).abs() < 2e-5,
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1486,7 +914,10 @@ mod tests {
         let result = ih
             .minimize(func, &[1.0, 1.0], &ineq_c)
             .expect("failed to create result");
-        assert!(result.fun < 1.0, "Expected fun < 1.0, got {}", result.fun);
+        assert!(
+            result.success && (result.fun - 0.5).abs() < 1e-6,
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1495,7 +926,7 @@ mod tests {
         let result = ft
             .minimize(rosenbrock, &[0.0, 0.0], &[])
             .expect("failed to create result");
-        assert!(result.fun < 1.0, "Expected fun < 1.0, got {}", result.fun);
+        assert!(result.success && result.fun < 1e-10, "{result:?}");
     }
 
     #[test]
@@ -1511,6 +942,9 @@ mod tests {
         let result = ft
             .minimize(func, &[0.5, 0.5], &c)
             .expect("failed to create result");
-        assert!(result.fun < 2.0, "Expected fun < 2.0, got {}", result.fun);
+        assert!(
+            result.success && (result.fun - 0.5).abs() < 1e-6,
+            "{result:?}"
+        );
     }
 }
