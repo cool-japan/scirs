@@ -380,6 +380,21 @@ pub(crate) fn seeded(seed: u64) -> StdRng {
     StdRng::seed_from_u64(seed)
 }
 
+/// Parameters of the same shapes that are the same in every run of a test
+#[cfg(test)]
+pub(crate) fn fixed_like(params: &[ArrayD<f32>], scale: f32) -> Tensors {
+    let mut k = 0.0f32;
+    params
+        .iter()
+        .map(|p| {
+            p.mapv(|_| {
+                k += 1.0;
+                scale * (k * k * 0.7 + k).sin()
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

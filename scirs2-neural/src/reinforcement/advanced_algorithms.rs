@@ -1,10 +1,12 @@
 //! Advanced RL algorithms: TD3, Rainbow DQN, IMPALA, MADDPG
 
-use crate::error::Result;
+use crate::continual::stack::{self, Stepper};
+use crate::error::{NeuralError, Result};
 use crate::reinforcement::policy::PolicyNetwork;
 use crate::reinforcement::replay_buffer::{PrioritizedReplayBuffer, ReplayBuffer};
 use crate::reinforcement::value::{QNetwork, ValueNetwork};
 use crate::reinforcement::{ExperienceBatch, LossInfo, RLAgent};
+use scirs2_core::ndarray::concatenate;
 use scirs2_core::ndarray::prelude::*;
 use std::collections::HashMap;
 
@@ -17,13 +19,19 @@ pub struct TD3Config {
     pub critic_lr: f32,
     pub gamma: f32,
     pub tau: f32,
+    /// Standard deviation of the noise of the target actions, in units of the actions
     pub policy_noise: f32,
+    /// Largest noise of the target actions
     pub noise_clip: f32,
+    /// Updates of the critics for each one of the actor and the target networks
     pub policy_delay: usize,
+    /// Standard deviation of the noise of [`TD3::select_action`]
     pub exploration_noise: f32,
     pub buffer_size: usize,
     pub batch_size: usize,
+    /// Smallest action in every dimension; a single value stands for all
     pub action_low: Array1<f32>,
+    /// Largest action in every dimension; a single value stands for all
     pub action_high: Array1<f32>,
 }
 
@@ -47,11 +55,17 @@ impl Default for TD3Config {
 }
 
 /// Twin Delayed Deep Deterministic Policy Gradients (Fujimoto et al. 2018)
+///
+/// The action is `tanh` of the output of the actor, scaled to the limits. All networks are
+/// trained with Adam.
 pub struct TD3 {
     actor: PolicyNetwork,
     target_actor: PolicyNetwork,
-    critic_1: ValueNetwork,
-    critic_2: ValueNetwork,
+    /// The critics, each with its target network and its optimizer
+    critics: [(ValueNetwork, ValueNetwork, Stepper); 2],
+    actor_stepper: Stepper,
+    low: Array1<f32>,
+    high: Array1<f32>,
     replay_buffer: ReplayBuffer,
     config: TD3Config,
     step_count: usize,
@@ -66,17 +80,42 @@ impl TD3 {
         hidden_sizes: Vec<usize>,
         config: TD3Config,
     ) -> Result<Self> {
+        let limits = |values: &Array1<f32>| {
+            values
+                .broadcast(action_dim)
+                .map(|v| v.to_owned())
+                .ok_or_else(|| {
+                    NeuralError::InvalidArgument(format!(
+                        "{} limits for {action_dim} dimensions of the actions",
+                        values.len()
+                    ))
+                })
+        };
+        let (low, high) = (limits(&config.action_low)?, limits(&config.action_high)?);
+        if !low.iter().zip(&high).all(|(low, high)| low < high) || config.policy_delay == 0 {
+            return Err(NeuralError::InvalidArgument(
+                "The lower limits must be below the upper ones, and policy_delay positive"
+                    .to_string(),
+            ));
+        }
         let actor = PolicyNetwork::new(state_dim, action_dim, hidden_sizes.clone(), true)?;
-        let target_actor = PolicyNetwork::new(state_dim, action_dim, hidden_sizes.clone(), true)?;
+        let target_actor = actor.duplicate()?;
         // Critic takes (state, action) concatenated
-        let critic_1 = ValueNetwork::new(state_dim + action_dim, 1, hidden_sizes.clone())?;
-        let critic_2 = ValueNetwork::new(state_dim + action_dim, 1, hidden_sizes)?;
+        let critic = || -> Result<_> {
+            let critic = ValueNetwork::new(state_dim + action_dim, 1, hidden_sizes.clone())?;
+            let target = critic.duplicate()?;
+            let stepper = critic.stepper(config.critic_lr);
+            Ok((critic, target, stepper))
+        };
+        let critics = [critic()?, critic()?];
         let buffer_size = config.buffer_size;
         Ok(Self {
+            actor_stepper: Stepper::adam(config.actor_lr, &actor.parameter_tensors()),
             actor,
             target_actor,
-            critic_1,
-            critic_2,
+            critics,
+            low,
+            high,
             replay_buffer: ReplayBuffer::new(buffer_size),
             config,
             step_count: 0,
@@ -97,15 +136,33 @@ impl TD3 {
         (-2.0 * u1.max(1e-10).ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
     }
 
+    /// Scale values between -1 and 1 to the limits
+    fn to_limits(&self, mut squashed: Array2<f32>) -> Array2<f32> {
+        for mut row in squashed.outer_iter_mut() {
+            for ((a, low), high) in row.iter_mut().zip(&self.low).zip(&self.high) {
+                *a = 0.5 * (low + high) + 0.5 * (high - low) * *a;
+            }
+        }
+        squashed
+    }
+
+    /// Actions of a policy without noise
+    fn actions(&self, policy: &PolicyNetwork, states: &ArrayView2<f32>) -> Result<Array2<f32>> {
+        Ok(self.to_limits(policy.outputs(states)?.mapv(f32::tanh)))
+    }
+
+    /// Select the action of the policy without noise
+    pub fn best_action(&self, state: &ArrayView1<f32>) -> Result<Array1<f32>> {
+        let states = state.insert_axis(Axis(0));
+        Ok(self.actions(&self.actor, &states)?.row(0).to_owned())
+    }
+
     /// Select action with exploration noise
     pub fn select_action(&mut self, state: &ArrayView1<f32>) -> Result<Array1<f32>> {
-        let mut action = self.actor.sample_action(state)?;
-        let noise = self.gauss_noise() * self.config.exploration_noise;
-        for v in action.iter_mut() {
-            *v = (*v + noise).clamp(
-                self.config.action_low.get(0).copied().unwrap_or(-1.0),
-                self.config.action_high.get(0).copied().unwrap_or(1.0),
-            );
+        let mut action = self.best_action(state)?;
+        for (i, a) in action.iter_mut().enumerate() {
+            let noise = self.gauss_noise() * self.config.exploration_noise;
+            *a = (*a + noise).clamp(self.low[i], self.high[i]);
         }
         Ok(action)
     }
@@ -122,7 +179,10 @@ impl TD3 {
         self.replay_buffer.add(s, a, r, ns, d)
     }
 
-    /// Train from the replay buffer
+    /// Train from the replay buffer: one step for the critics, and for the actor and the target
+    /// networks after every `policy_delay` of them
+    ///
+    /// Without enough stored experiences for a batch, nothing happens, and there are no losses.
     pub fn update(&mut self) -> Result<LossInfo> {
         if self.replay_buffer.len() < self.config.batch_size {
             return Ok(LossInfo {
@@ -135,26 +195,63 @@ impl TD3 {
         }
         let batch = self.replay_buffer.sample(self.config.batch_size)?;
         let n = batch.states.nrows();
-        // Simplified critic loss (MSE targets)
-        let mut critic_loss = 0.0f32;
-        for i in 0..n {
-            let r = batch.rewards[i];
-            // Clipped target Q (simplified)
-            let target_q = r + if batch.dones[i] {
-                0.0
-            } else {
-                self.config.gamma * r
-            };
-            // Proxy: use reward as Q estimate
-            let q1 = r;
-            critic_loss += (q1 - target_q).powi(2);
+        let join = |states: &Array2<f32>, actions: &Array2<f32>| {
+            concatenate(Axis(1), &[states.view(), actions.view()])
+                .map_err(|e| NeuralError::ShapeMismatch(format!("States and actions: {e}")))
+        };
+
+        let mut next_actions = self.actions(&self.target_actor, &batch.next_states.view())?;
+        let (std, limit) = (self.config.policy_noise, self.config.noise_clip);
+        for mut row in next_actions.outer_iter_mut() {
+            for (i, a) in row.iter_mut().enumerate() {
+                let noise = (self.gauss_noise() * std).clamp(-limit, limit);
+                *a = (*a + noise).clamp(self.low[i], self.high[i]);
+            }
         }
-        critic_loss /= n.max(1) as f32;
+        let next = join(&batch.next_states, &next_actions)?;
+        let next_1 = self.critics[0].1.predict_batch(&next.view())?;
+        let next_2 = self.critics[1].1.predict_batch(&next.view())?;
+        let targets: Vec<f32> = (0..n)
+            .map(|i| {
+                let future = if batch.dones[i] {
+                    0.0
+                } else {
+                    next_1[i].min(next_2[i])
+                };
+                batch.rewards[i] + self.config.gamma * future
+            })
+            .collect();
+        let inputs = join(&batch.states, &batch.actions)?;
+        let mut critic_loss = 0.0;
+        for (critic, _, stepper) in &mut self.critics {
+            critic_loss += critic.fit_step(&inputs.view(), &targets, stepper)?;
+        }
 
         // Policy loss (delayed updates)
         self.step_count += 1;
         let policy_loss = if self.step_count.is_multiple_of(self.config.policy_delay) {
-            Some(critic_loss * 0.1)
+            let squashed = self.actor.outputs(&batch.states.view())?.mapv(f32::tanh);
+            let inputs = join(&batch.states, &self.to_limits(squashed.clone()))?;
+            let (values, slopes) = self.critics[0].0.input_gradient(&inputs.view())?;
+            // Gradient of -mean(Q) for the outputs of the actor
+            let first = batch.states.ncols();
+            let grad = Array2::from_shape_fn(squashed.raw_dim(), |(i, j)| {
+                let scale = 0.5 * (self.high[j] - self.low[j]);
+                let slope = 1.0 - squashed[[i, j]] * squashed[[i, j]];
+                -slopes[[i, first + j]] * scale * slope / n as f32
+            });
+            let gradients = self.actor.output_gradient(&batch.states.view(), grad)?;
+            let mut params = self.actor.parameter_tensors();
+            self.actor_stepper.step(&mut params, &gradients);
+            self.actor.set_parameter_tensors(&params)?;
+
+            let tau = self.config.tau;
+            let target = stack::mix(&self.target_actor.parameter_tensors(), &params, tau);
+            self.target_actor.set_parameter_tensors(&target)?;
+            for (critic, target, _) in &mut self.critics {
+                target.follow(critic, tau)?;
+            }
+            Some(-values.iter().sum::<f32>() / n as f32)
         } else {
             None
         };
@@ -214,13 +311,14 @@ impl Default for RainbowConfig {
     }
 }
 
-/// Rainbow DQN agent (Hessel et al. 2018)
+/// The networks and the buffer of Rainbow DQN (Hessel et al. 2018), without its training
+///
+/// Rainbow needs distributions of the values and noisy layers, which [`QNetwork`] does not have,
+/// so [`update`](Self::update) is an error. [`DoubleDQN`](crate::reinforcement::value::DoubleDQN)
+/// can be trained.
 pub struct RainbowDQN {
     online_net: QNetwork,
-    target_net: QNetwork,
     per_buffer: PrioritizedReplayBuffer,
-    config: RainbowConfig,
-    step: usize,
 }
 
 impl RainbowDQN {
@@ -231,16 +329,12 @@ impl RainbowDQN {
         hidden_sizes: Vec<usize>,
         config: RainbowConfig,
     ) -> Result<Self> {
-        let online_net = QNetwork::new(state_dim, action_dim, hidden_sizes.clone(), true)?;
-        let target_net = QNetwork::new(state_dim, action_dim, hidden_sizes, true)?;
+        let online_net = QNetwork::new(state_dim, action_dim, hidden_sizes, true)?;
         let buffer =
             PrioritizedReplayBuffer::new(config.buffer_size, config.per_alpha, config.per_beta0);
         Ok(Self {
             online_net,
-            target_net,
             per_buffer: buffer,
-            config,
-            step: 0,
         })
     }
 
@@ -266,39 +360,17 @@ impl RainbowDQN {
         self.per_buffer.add(s, a, r, ns, d)
     }
 
-    /// Train
+    /// Not implemented
+    ///
+    /// # Errors
+    ///
+    /// Always `NotImplementedError`.
     pub fn update(&mut self) -> Result<LossInfo> {
-        if self.per_buffer.len() < self.config.batch_size {
-            return Ok(LossInfo {
-                policy_loss: None,
-                value_loss: None,
-                entropy_loss: None,
-                total_loss: 0.0,
-                metrics: HashMap::new(),
-            });
-        }
-        let (batch, weights, indices) = self.per_buffer.sample(self.config.batch_size)?;
-        let n = batch.states.nrows();
-        let mut td_errors = Vec::with_capacity(n);
-        let mut loss = 0.0f32;
-        for i in 0..n {
-            let td = batch.rewards[i] * weights[i];
-            td_errors.push(td.abs());
-            loss += td.powi(2);
-        }
-        loss /= n.max(1) as f32;
-        self.per_buffer.update_priorities(&indices, &td_errors)?;
-        self.step += 1;
-        if self.step.is_multiple_of(self.config.target_update_freq) {
-            // Target network sync (stub)
-        }
-        Ok(LossInfo {
-            policy_loss: None,
-            value_loss: Some(loss),
-            entropy_loss: None,
-            total_loss: loss,
-            metrics: HashMap::new(),
-        })
+        Err(NeuralError::NotImplementedError(
+            "Rainbow needs distributional and noisy Q-networks, which do not exist here: \
+             use DoubleDQN"
+                .to_string(),
+        ))
     }
 }
 
@@ -328,7 +400,7 @@ impl Default for IMPALAConfig {
     }
 }
 
-/// IMPALA learner (Espeholt et al. 2018)
+/// Policy, value function and V-trace targets of IMPALA (Espeholt et al. 2018)
 pub struct IMPALA {
     policy: PolicyNetwork,
     value_fn: ValueNetwork,
@@ -354,6 +426,15 @@ impl IMPALA {
     }
 
     /// Compute V-trace targets from a trajectory
+    ///
+    /// These are `v_t = V_t + δ_t + γ c_t (v_{t+1} - V_{t+1})` with the clipped ratios `ρ` and
+    /// `c` of the probabilities and `δ_t = ρ_t (r_t + γ V_{t+1} - V_t)` (equation 1 of the
+    /// paper). After the last step, `V_{t+1}` is one more entry of `values`; without it, and if
+    /// the episode is not done, the last target is the value itself.
+    ///
+    /// # Panics
+    ///
+    /// Panics if one of the other slices is shorter than `rewards`.
     pub fn compute_vtrace_targets(
         &self,
         rewards: &[f32],
@@ -362,26 +443,25 @@ impl IMPALA {
         behaviour_log_probs: &[f32],
         dones: &[bool],
     ) -> Vec<f32> {
-        let n = rewards.len();
-        let mut targets = vec![0.0f32; n];
-        if n == 0 {
-            return targets;
-        }
-        targets[n - 1] = values.last().copied().unwrap_or(0.0);
-        for i in (0..n - 1).rev() {
-            let rho = (log_probs[i] - behaviour_log_probs[i])
-                .exp()
-                .min(self.config.rho_bar);
-            let c = (log_probs[i] - behaviour_log_probs[i])
-                .exp()
-                .min(self.config.c_bar);
-            let next_val = if dones[i] { 0.0 } else { targets[i + 1] };
-            let delta = rho * (rewards[i] + self.config.gamma * next_val - values[i]);
-            targets[i] = values[i]
-                + delta
-                + self.config.gamma
-                    * c
-                    * (targets[i + 1] - (if dones[i] { 0.0 } else { values[i + 1] }));
+        let gamma = self.config.gamma;
+        let mut targets = vec![0.0f32; rewards.len()];
+        // v_{t+1} - V_{t+1}
+        let mut correction = 0.0;
+        for t in (0..rewards.len()).rev() {
+            let next = if dones[t] {
+                correction = 0.0;
+                Some(0.0)
+            } else {
+                values.get(t + 1).copied()
+            };
+            let change = next.map_or(0.0, |next| {
+                let ratio = (log_probs[t] - behaviour_log_probs[t]).exp();
+                let delta =
+                    ratio.min(self.config.rho_bar) * (rewards[t] + gamma * next - values[t]);
+                delta + gamma * ratio.min(self.config.c_bar) * correction
+            });
+            targets[t] = values[t] + change;
+            correction = change;
         }
         targets
     }
@@ -431,7 +511,7 @@ impl Default for MADDPGConfig {
     }
 }
 
-/// Multi-Agent DDPG (Lowe et al. 2017)
+/// The networks of Multi-Agent DDPG (Lowe et al. 2017), without its training
 pub struct MADDPG {
     agents: Vec<PolicyNetwork>,
     critics: Vec<ValueNetwork>,
@@ -471,8 +551,10 @@ impl MADDPG {
 
     /// Act for agent `agent_idx`
     pub fn act(&self, agent_idx: usize, state: &ArrayView1<f32>) -> Result<Array1<f32>> {
-        let idx = agent_idx.min(self.agents.len().saturating_sub(1));
-        self.agents[idx].sample_action(state)
+        let agent = self.agents.get(agent_idx).ok_or_else(|| {
+            NeuralError::InvalidArgument(format!("Agent {agent_idx} of {}", self.agents.len()))
+        })?;
+        agent.sample_action(state)
     }
 
     /// Number of agents
@@ -481,7 +563,7 @@ impl MADDPG {
     }
 }
 
-/// Enhanced Q-Network with dueling and noisy layers
+/// Dueling Q-network; the noise is for the caller to add, as the layers have none
 pub struct EnhancedQNetwork {
     inner: QNetwork,
     noisy_std: f32,
@@ -642,5 +724,115 @@ mod tests {
         let config = ExplorationConfig::default();
         assert_eq!(config.strategy, ExplorationStrategy::EpsilonGreedy);
         assert!((config.epsilon - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn td3_learns() {
+        let config = TD3Config {
+            actor_lr: 1e-3,
+            critic_lr: 3e-3,
+            batch_size: 80,
+            tau: 0.05,
+            action_low: array![0.0, -4.0],
+            action_high: array![2.0, 4.0],
+            ..TD3Config::default()
+        };
+        let mut td3 = TD3::new(1, 2, vec![32], config).expect("TD3");
+        let fixed = stack::fixed_like(&td3.actor.parameter_tensors(), 0.2);
+        td3.actor.set_parameter_tensors(&fixed).expect("set");
+        td3.target_actor = td3.actor.duplicate().expect("copy");
+        for (critic, target, _) in &mut td3.critics {
+            critic.fix(0.5);
+            *target = critic.duplicate().expect("copy");
+        }
+        // One step with the best action (1.5, -2)
+        let reward = |a: f32, b: f32| -(a - 1.5).powi(2) - 0.25 * (b + 2.0).powi(2);
+        for i in 0..400 {
+            let action = array![(i % 20) as f32 / 9.5, (i / 20) as f32 / 2.375 - 4.0];
+            let r = reward(action[0], action[1]);
+            td3.store(array![1.0], action, r, array![1.0], true)
+                .expect("store");
+        }
+        let mut policy_losses = 0;
+        for _ in 0..2500 {
+            let info = td3.update().expect("update");
+            policy_losses += usize::from(info.policy_loss.is_some());
+        }
+        assert_eq!(policy_losses, 1250);
+        let action = td3.best_action(&array![1.0f32].view()).expect("action");
+        // The mean reward of random actions is -2.9, and the best one 0.
+        let found = reward(action[0], action[1]);
+        // The actor follows the critic, whose maximum is only near the one of the reward.
+        let q = |a: f32, b: f32| {
+            let value = td3.critics[0].0.predict(&array![1.0f32, a, b].view());
+            value.expect("value")
+        };
+        let best = (0..=40 * 41)
+            .map(|k| q((k % 41) as f32 / 20.0, (k / 41) as f32 / 5.0 - 4.0))
+            .fold(f32::MIN, f32::max);
+        let gap = best - q(action[0], action[1]);
+        assert!(found > -0.25 && gap < 0.1, "{action} {found} {gap}");
+        let noisy = td3.select_action(&array![1.0f32].view()).expect("action");
+        assert!(noisy != action && noisy[0] <= 2.0);
+
+        let wrong = TD3Config {
+            action_low: array![-1.0, -1.0, -1.0],
+            ..TD3Config::default()
+        };
+        assert!(TD3::new(1, 2, vec![4], wrong).is_err());
+    }
+
+    #[test]
+    fn td3_bootstraps_from_the_targets() {
+        let config = TD3Config {
+            critic_lr: 1e-2,
+            batch_size: 16,
+            tau: 0.1,
+            gamma: 0.5,
+            ..TD3Config::default()
+        };
+        let mut td3 = TD3::new(1, 1, vec![16], config).expect("TD3");
+        for i in 0..64 {
+            let action = array![i as f32 / 32.0 - 1.0];
+            td3.store(array![1.0], action, 1.0, array![1.0], false)
+                .expect("store");
+        }
+        for _ in 0..1500 {
+            td3.update().expect("update");
+        }
+        // 1 + 0.5 + 0.25 + ...
+        let (q, _, _) = &td3.critics[0];
+        let value = q.predict(&array![1.0f32, 0.2].view()).expect("value");
+        assert!((value - 2.0).abs() < 0.15, "{value}");
+    }
+
+    #[test]
+    fn rainbow_does_not_invent_losses() {
+        let mut rainbow = RainbowDQN::new(4, 2, vec![8], RainbowConfig::default()).expect("nets");
+        assert!(rainbow.update().is_err());
+    }
+
+    #[test]
+    fn vtrace_targets() {
+        let config = IMPALAConfig {
+            gamma: 0.5,
+            ..IMPALAConfig::default()
+        };
+        let impala = IMPALA::new(4, 2, vec![8], false, config).expect("IMPALA");
+        let targets = |values: &[f32], ratios: [f32; 3], dones: [bool; 3]| {
+            let log_probs = ratios.map(f32::ln);
+            impala.compute_vtrace_targets(&[1.0, 2.0, 3.0], values, &log_probs, &[0.0; 3], &dones)
+        };
+        let close = |a: &[f32], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let values = [0.5f32, 1.0, -1.0, 4.0];
+        // For the own policy these are the discounted sums with the value at the end.
+        let found = targets(&values, [1.0; 3], [false; 3]);
+        assert!(close(&found, [3.25, 4.5, 5.0]), "{found:?}");
+        // Ratios 2 (clipped to 1), 0.5 and 0.25, and the end of an episode after the second step
+        let found = targets(&values, [2.0, 0.5, 0.25], [false, true, false]);
+        assert!(close(&found, [1.75, 1.5, 0.5]), "{found:?}");
+        // 1 + 0.5 * 2 + 0.25 * -1 and 2 + 0.5 * -1
+        let found = targets(&values[..3], [1.0; 3], [false; 3]);
+        assert!(close(&found, [1.75, 1.5, -1.0]), "{found:?}");
     }
 }

@@ -659,6 +659,16 @@ mod tests {
         (states, actions)
     }
 
+    /// Set the biases so that no unit of the hidden layer is near the kink of ReLU
+    fn smooth(policy: &mut PolicyNetwork) -> Tensors {
+        let mut params = policy.parameter_tensors();
+        for (i, bias) in params[1].iter_mut().enumerate() {
+            *bias = if i % 3 == 0 { -3.0 } else { 3.0 };
+        }
+        policy.set_parameter_tensors(&params).expect("set");
+        params
+    }
+
     /// Derivative of a function of the parameters in a direction
     fn slope(
         policy: &mut PolicyNetwork,
@@ -685,6 +695,7 @@ mod tests {
             if continuous {
                 policy.log_std = Some(array![0.3, -0.4]);
             }
+            smooth(&mut policy);
             let (states, actions) = batch(continuous);
             let weights = [0.5f32, -1.0, 0.3, 0.8, -0.2, 0.1];
             let gradient = policy
@@ -725,12 +736,7 @@ mod tests {
                 policy.log_std = Some(array![0.3, -0.4]);
             }
             let (states, _) = batch(continuous);
-            let mut params = policy.parameter_tensors();
-            // No unit of the hidden layer is near the kink of ReLU.
-            for (i, bias) in params[1].iter_mut().enumerate() {
-                *bias = if i % 3 == 0 { -3.0 } else { 3.0 };
-            }
-            policy.set_parameter_tensors(&params).expect("set");
+            let params = smooth(&mut policy);
             let v: Tensors = params
                 .iter()
                 .enumerate()

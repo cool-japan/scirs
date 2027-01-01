@@ -1274,7 +1274,7 @@ mod tests {
         let [first, second] = tasks();
         // Both tasks have other inputs, so that the new data say little about the old task.
         let second = (second.0 * 0.5 + 1.0, second.1);
-        let accuracy = |weight: f32| {
+        let change = |weight: f32| {
             let config = LwFConfig {
                 distillation_weight: weight,
                 distillation_epochs: 150,
@@ -1299,6 +1299,9 @@ mod tests {
                 .expect("output");
             (new - old).mapv(f32::abs).sum()
         };
-        assert!(accuracy(5.0) < 0.5 * accuracy(0.0));
+        // The start is random: compare means, not single networks.
+        let mean = |weight: f32| (0..6).map(|_| change(weight)).sum::<f32>() / 6.0;
+        let (with, without) = (mean(5.0), mean(0.0));
+        assert!(with < 0.5 * without, "{with} {without}");
     }
 }

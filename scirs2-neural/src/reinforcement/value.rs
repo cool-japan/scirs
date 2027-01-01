@@ -3,6 +3,8 @@
 use crate::continual::stack::{self, Stepper, Tensors};
 use crate::error::{NeuralError, Result};
 use crate::layers::{Dense, Layer};
+use crate::reinforcement::policy::largest;
+use crate::reinforcement::trpo::check_lengths;
 use crate::reinforcement::{ExperienceBatch, LossInfo};
 use scirs2_core::ndarray::prelude::*;
 use scirs2_core::random::rng;
@@ -120,6 +122,13 @@ impl ValueNetwork {
             .map_err(|e| NeuralError::InvalidArgument(format!("value gradient: {e}")))?;
         let values = (0..inputs.nrows()).map(|i| trace.output[[i, 0]]).collect();
         Ok((values, grad))
+    }
+
+    /// The same start in every run of a test
+    #[cfg(test)]
+    pub(crate) fn fix(&mut self, scale: f32) {
+        let fixed = stack::fixed_like(&stack::parameters(&self.layers), scale);
+        stack::set_parameters(&mut self.layers, &fixed).expect("same shapes");
     }
 
     pub(crate) fn duplicate(&self) -> Result<Self> {
@@ -309,6 +318,66 @@ impl QNetwork {
         }
     }
 
+    /// Mean of `(Q(s_i, a_i) - target_i)²` and its gradient for the parameters in the order of `parameter_tensors`
+    pub(crate) fn td_gradient(
+        &self,
+        states: &ArrayView2<f32>,
+        actions: &[usize],
+        targets: &[f32],
+    ) -> Result<(f32, Tensors)> {
+        let q = self.forward(states)?;
+        let n = actions.len() as f32;
+        let mut grad = Array2::zeros(q.raw_dim());
+        let mut loss = 0.0;
+        for (i, (&action, target)) in actions.iter().zip(targets).enumerate() {
+            let error = q[[i, action]] - target;
+            loss += error * error / n;
+            grad[[i, action]] = 2.0 * error / n;
+        }
+        let trunk = stack::forward(&self.layers, states.to_owned().into_dyn())?;
+        if !self.dueling {
+            return Ok((
+                loss,
+                stack::backward(&self.layers, &trunk, grad.into_dyn())?.0,
+            ));
+        }
+        // Q = V + A - mean(A)
+        let sums = grad.sum_axis(Axis(1)).insert_axis(Axis(1));
+        let of_advantages = &grad - &(&sums / self.action_dim as f32);
+        let advantage = stack::forward(&self.advantage_layers, trunk.output.clone())?;
+        let (advantage_gradients, grad_a) =
+            stack::backward(&self.advantage_layers, &advantage, of_advantages.into_dyn())?;
+        let value = stack::forward(&self.value_layers, trunk.output.clone())?;
+        let (value_gradients, grad_v) =
+            stack::backward(&self.value_layers, &value, sums.into_dyn())?;
+        let (mut gradients, _) = stack::backward(&self.layers, &trunk, grad_a + grad_v)?;
+        gradients.extend(advantage_gradients);
+        gradients.extend(value_gradients);
+        Ok((loss, gradients))
+    }
+
+    /// Parameters of the common layers, the advantage head and the value head
+    pub(crate) fn parameter_tensors(&self) -> Tensors {
+        let mut params = stack::parameters(&self.layers);
+        params.extend(stack::parameters(&self.advantage_layers));
+        params.extend(stack::parameters(&self.value_layers));
+        params
+    }
+
+    pub(crate) fn set_parameter_tensors(&mut self, params: &[ArrayD<f32>]) -> Result<()> {
+        let common = stack::parameters(&self.layers).len();
+        let advantage = stack::parameters(&self.advantage_layers).len();
+        if params.len() < common + advantage {
+            return Err(NeuralError::InvalidArgument(
+                "The parameters belong to another network".to_string(),
+            ));
+        }
+        stack::set_parameters(&mut self.layers, &params[..common])?;
+        let (own, rest) = params[common..].split_at(advantage);
+        stack::set_parameters(&mut self.advantage_layers, own)?;
+        stack::set_parameters(&mut self.value_layers, rest)
+    }
+
     /// Q-values for a single state → shape `[action_dim]`
     pub fn predict(&self, state: &ArrayView1<f32>) -> Result<Array1<f32>> {
         let input = state.to_owned().insert_axis(Axis(0));
@@ -329,11 +398,14 @@ impl QNetwork {
 
 // ── DQN ──────────────────────────────────────────────────────────────────────
 
-/// Deep Q-Network agent
+/// Deep Q-Network agent (Mnih et al., 2015)
+///
+/// Minimizes `(r + γ max_a Q'(s', a) - Q(s, a))²` with Adam, where the target network `Q'` gets
+/// the parameters of `Q` at the start and after every `target_update_freq` updates.
 pub struct DQN {
     q_network: QNetwork,
     target_network: QNetwork,
-    learning_rate: f32,
+    stepper: Stepper,
     gamma: f32,
     exploration_rate: f32,
     target_update_freq: usize,
@@ -353,11 +425,13 @@ impl DQN {
         target_update_freq: usize,
     ) -> Result<Self> {
         let q_network = QNetwork::new(state_dim, action_dim, hidden_sizes.clone(), false)?;
-        let target_network = QNetwork::new(state_dim, action_dim, hidden_sizes, false)?;
+        let mut target_network = QNetwork::new(state_dim, action_dim, hidden_sizes, false)?;
+        let params = q_network.parameter_tensors();
+        target_network.set_parameter_tensors(&params)?;
         Ok(Self {
             q_network,
             target_network,
-            learning_rate,
+            stepper: Stepper::adam(learning_rate, &params),
             gamma,
             exploration_rate: exploration_initial,
             target_update_freq,
@@ -389,52 +463,62 @@ impl DQN {
     }
 
     /// Update the Q-network from a batch of experiences
+    ///
+    /// The action of a row is the index of its largest entry. Returns the mean squared error
+    /// before the step.
+    ///
+    /// # Errors
+    ///
+    /// For an empty batch, and parts of different length.
     pub fn update(&mut self, batch: &ExperienceBatch) -> Result<f32> {
-        let batch_size = batch.states.nrows();
-        let (_, action_dim) = self.q_network.dims();
+        self.step(batch, false)
+    }
 
-        // Compute target Q-values using the target network
-        let next_q = self.target_network.forward(&batch.next_states.view())?;
-        let mut targets = Array2::zeros((batch_size, action_dim));
-        let current_q = self.q_network.forward(&batch.states.view())?;
-        let mut td_loss = 0.0f32;
-
-        for i in 0..batch_size {
-            let next_max = next_q
-                .row(i)
-                .iter()
-                .cloned()
-                .fold(f32::NEG_INFINITY, f32::max);
-            let target_val = if batch.dones[i] {
-                batch.rewards[i]
-            } else {
-                batch.rewards[i] + self.gamma * next_max
-            };
-            // Identify action taken (argmax of actions batch)
-            let act = batch
-                .actions
-                .row(i)
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).expect("non-NaN"))
-                .map(|(j, _)| j)
-                .unwrap_or(0);
-            targets.row_mut(i).assign(&current_q.row(i));
-            if act < action_dim {
-                let td_err = target_val - current_q[[i, act]];
-                targets[[i, act]] = target_val;
-                td_loss += td_err * td_err;
-            }
+    /// With `double`, `Q` chooses the action whose value `Q'` gives
+    fn step(&mut self, batch: &ExperienceBatch, double: bool) -> Result<f32> {
+        let n = batch.states.nrows();
+        check_lengths(
+            n,
+            &[
+                batch.actions.nrows(),
+                batch.rewards.len(),
+                batch.next_states.nrows(),
+                batch.dones.len(),
+            ],
+        )?;
+        if n == 0 || batch.actions.ncols() != self.q_network.action_dim {
+            return Err(NeuralError::InvalidArgument(format!(
+                "A batch of {n} actions with {} entries for {} actions",
+                batch.actions.ncols(),
+                self.q_network.action_dim
+            )));
         }
-        td_loss /= batch_size.max(1) as f32;
+        let next = self.target_network.forward(&batch.next_states.view())?;
+        let chooser = if double {
+            self.q_network.forward(&batch.next_states.view())?
+        } else {
+            next.clone()
+        };
+        let targets: Vec<f32> = (0..n)
+            .map(|i| {
+                let future = next[[i, largest(&chooser.row(i))]];
+                let future = if batch.dones[i] { 0.0 } else { future };
+                batch.rewards[i] + self.gamma * future
+            })
+            .collect();
+        let actions: Vec<usize> = batch.actions.outer_iter().map(|a| largest(&a)).collect();
+        let (loss, gradients) =
+            self.q_network
+                .td_gradient(&batch.states.view(), &actions, &targets)?;
+        let mut params = self.q_network.parameter_tensors();
+        self.stepper.step(&mut params, &gradients);
+        self.q_network.set_parameter_tensors(&params)?;
 
-        // Periodically sync target network weights
         self.update_step += 1;
         if self.update_step.is_multiple_of(self.target_update_freq) {
-            // Simplified: no weight copying (would require parameter access)
-            // In a real implementation this would copy q_network weights → target_network
+            self.target_network.set_parameter_tensors(&params)?;
         }
-        Ok(td_loss)
+        Ok(loss)
     }
 
     /// Number of gradient steps taken
@@ -453,7 +537,8 @@ impl DQN {
     }
 }
 
-/// Double DQN variant
+/// Double DQN variant (van Hasselt, Guez and Silver, 2016): the network chooses the action
+/// whose value the target network gives
 pub struct DoubleDQN {
     inner: DQN,
 }
@@ -488,7 +573,7 @@ impl DoubleDQN {
 
     /// Update using Double DQN targets
     pub fn update(&mut self, batch: &ExperienceBatch) -> Result<LossInfo> {
-        let loss = self.inner.update(batch)?;
+        let loss = self.inner.step(batch, true)?;
         Ok(LossInfo {
             policy_loss: None,
             value_loss: Some(loss),
@@ -569,5 +654,90 @@ mod tests {
         let state = Array1::zeros(4);
         let action = ddqn.select_action(&state.view(), true).expect("action ok");
         assert!(action < 2);
+    }
+
+    #[test]
+    fn td_gradients_are_derivatives() {
+        let states = Array2::from_shape_fn((5, 3), |(i, j)| ((3 * i + j) as f32).cos());
+        let (actions, targets) = ([0, 1, 1, 0, 1], [0.5f32, -1.0, 2.0, 0.0, 1.0]);
+        for dueling in [false, true] {
+            let mut net = QNetwork::new(3, 2, vec![6, 5], dueling).expect("network");
+            let fixed = stack::fixed_like(&net.parameter_tensors(), 0.7);
+            net.set_parameter_tensors(&fixed).expect("set");
+            let (_, gradient) = net
+                .td_gradient(&states.view(), &actions, &targets)
+                .expect("gradient");
+            let params = net.parameter_tensors();
+            assert_eq!(params.len(), gradient.len());
+            for k in 0..params.len() {
+                let square = f64::from(gradient[k].iter().map(|g| g * g).sum::<f32>());
+                let h = 3e-3 / square.sqrt().max(1e-3) as f32;
+                let mut loss = |h: f32| {
+                    let mut p = params.clone();
+                    p[k].scaled_add(h, &gradient[k]);
+                    net.set_parameter_tensors(&p).expect("set");
+                    let result = net.td_gradient(&states.view(), &actions, &targets);
+                    f64::from(result.expect("loss").0)
+                };
+                let numeric = (loss(h) - loss(-h)) / f64::from(2.0 * h);
+                assert!(
+                    (numeric - square).abs() < 0.03 * square + 1e-2,
+                    "{numeric} {square}"
+                );
+            }
+        }
+    }
+
+    /// A chain of five states: right ends with the reward 1, left goes back without one
+    fn chain() -> ExperienceBatch {
+        let hot = |k: usize, n: usize| Array1::from_shape_fn(n, |i| f32::from(u8::from(i == k)));
+        let (mut s, mut a, mut ns) = (
+            Array2::zeros((10, 5)),
+            Array2::zeros((10, 2)),
+            Array2::zeros((10, 5)),
+        );
+        for k in 0..10 {
+            let (state, right) = (k / 2, k % 2);
+            s.row_mut(k).assign(&hot(state, 5));
+            a.row_mut(k).assign(&hot(right, 2));
+            let next = if right == 1 {
+                (state + 1).min(4)
+            } else {
+                state.saturating_sub(1)
+            };
+            ns.row_mut(k).assign(&hot(next, 5));
+        }
+        let last = |k: usize| k == 9;
+        ExperienceBatch {
+            states: s,
+            actions: a,
+            rewards: Array1::from_shape_fn(10, |k| if last(k) { 1.0 } else { 0.0 }),
+            next_states: ns,
+            dones: Array1::from_shape_fn(10, last),
+            info: None,
+        }
+    }
+
+    #[test]
+    fn dqn_learns_the_optimal_values() {
+        let batch = chain();
+        let mut dqn = DQN::new(5, 2, vec![32], 5e-3, 0.8, 0.0, 20).expect("DQN");
+        let mut double = DoubleDQN::new(5, 2, vec![32], 5e-3, 0.8, 0.0, 20).expect("DQN");
+        for _ in 0..1500 {
+            dqn.update(&batch).expect("update");
+            double.update(&batch).expect("update");
+        }
+        for net in [&dqn.q_network, &double.inner.q_network] {
+            for state in 0..5 {
+                let q = net.predict(&batch.states.row(2 * state)).expect("values");
+                let right = 0.8f32.powi(4 - state as i32);
+                let left = 0.8 * 0.8f32.powi(4 - state.saturating_sub(1) as i32);
+                assert!((q[1] - right).abs() < 0.05, "{state} {q} {right}");
+                assert!((q[0] - left).abs() < 0.05, "{state} {q} {left}");
+            }
+        }
+        let mut wrong = chain();
+        wrong.rewards = Array1::zeros(3);
+        assert!(dqn.update(&wrong).is_err());
     }
 }

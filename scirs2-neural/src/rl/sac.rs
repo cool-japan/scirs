@@ -92,6 +92,8 @@ pub struct SACInfo {
     pub alpha: f64,
     /// Alpha loss `E[-α (log π(a|s) + target entropy)]` (0 when `auto_alpha = false`).
     pub alpha_loss: f64,
+    /// Estimate of the entropy of the policy, `-E[log π(a|s)]`.
+    pub entropy: f64,
 }
 
 /// Rate of decay, first moment
@@ -335,7 +337,11 @@ impl StochasticActor {
     }
 
     /// Sample squashed actions `[batch, act_dim]` and their log-probabilities `[batch]`.
-    fn sample(&self, obs: &Array2<f64>, rng: &mut XorShift64) -> (Array2<f64>, Array1<f64>) {
+    pub(crate) fn sample(
+        &self,
+        obs: &Array2<f64>,
+        rng: &mut XorShift64,
+    ) -> (Array2<f64>, Array1<f64>) {
         let noise = self.noise(obs.nrows(), rng);
         self.squash(&self.net.forward(obs), &noise)
     }
@@ -660,6 +666,7 @@ impl<F: 'static> SAC<F> {
             actor_loss,
             alpha: self.log_alpha.exp(),
             alpha_loss,
+            entropy: -mean_log_prob,
         }
     }
 

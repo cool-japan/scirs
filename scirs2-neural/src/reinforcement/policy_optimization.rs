@@ -1,8 +1,10 @@
 //! Advanced policy optimisation — NPG, MAML, curiosity-driven agents
 
-use crate::error::Result;
+use crate::continual::stack::{self, Stepper};
+use crate::error::{NeuralError, Result};
 use crate::reinforcement::curiosity::ICM;
 use crate::reinforcement::policy::PolicyNetwork;
+use crate::reinforcement::trpo::check_lengths;
 use crate::reinforcement::value::ValueNetwork;
 use crate::reinforcement::{ExperienceBatch, LossInfo};
 use scirs2_core::ndarray::prelude::*;
@@ -46,10 +48,14 @@ impl Default for NPGConfig {
     }
 }
 
-/// Natural Policy Gradient agent
+/// Natural Policy Gradient agent (Kakade, 2001)
+///
+/// A step is `learning_rate` times the solution `x` of `(F + damping) x = g`, with the Fisher
+/// information `F` of the policy and the policy gradient `g`.
 pub struct NaturalPolicyGradient {
     policy: PolicyNetwork,
     value_function: ValueNetwork,
+    value_stepper: Stepper,
     config: NPGConfig,
 }
 
@@ -66,9 +72,77 @@ impl NaturalPolicyGradient {
         let value_function = ValueNetwork::new(state_dim, 1, hidden_sizes)?;
         Ok(Self {
             policy,
+            value_stepper: value_function.stepper(config.value_lr),
             value_function,
             config,
         })
+    }
+
+    /// One natural gradient step of the policy, for advantages of its own actions
+    ///
+    /// At most `fisher_batch_size` of the states, at regular distances, are used for the Fisher
+    /// information. Returns the loss `-mean(A log π(a|s))` before the step.
+    ///
+    /// # Errors
+    ///
+    /// For parts of different length, and advantages that are not finite.
+    pub fn update(
+        &mut self,
+        states: &ArrayView2<f32>,
+        actions: &ArrayView2<f32>,
+        advantages: &ArrayView1<f32>,
+    ) -> Result<f32> {
+        let n = states.nrows();
+        check_lengths(n, &[actions.nrows(), advantages.len()])?;
+        if advantages.iter().any(|a| !a.is_finite()) {
+            return Err(NeuralError::InvalidArgument(
+                "The advantages must be finite".to_string(),
+            ));
+        }
+        if n == 0 {
+            return Ok(0.0);
+        }
+        let weights: Vec<f32> = advantages.iter().map(|a| a / n as f32).collect();
+        let log_probs = self.policy.log_probs(states, actions)?;
+        let loss = -log_probs
+            .iter()
+            .zip(&weights)
+            .map(|(l, w)| l * w)
+            .sum::<f32>();
+        let gradient = self.policy.score_gradient(states, actions, &weights, 0.0)?;
+        let used = self.config.fisher_batch_size.clamp(1, n);
+        let rows: Vec<usize> = (0..used).map(|i| i * n / used).collect();
+        let sample = states.select(Axis(0), &rows);
+        let damping = self.config.fisher_damping;
+        let (step, _) = stack::conjugate_gradient(
+            |v| {
+                let mut product = self.policy.fisher_product(&sample.view(), v)?;
+                stack::add_scaled(&mut product, damping, v);
+                Ok(product)
+            },
+            &gradient,
+            self.config.cg_iterations,
+            f64::from(self.config.cg_tolerance),
+        )?;
+        let mut params = self.policy.parameter_tensors();
+        stack::add_scaled(&mut params, self.config.learning_rate, &step);
+        self.policy.set_parameter_tensors(&params)?;
+        Ok(loss)
+    }
+
+    /// One step of Adam for the value function; returns the mean squared error before it
+    pub fn update_value(
+        &mut self,
+        states: &ArrayView2<f32>,
+        returns: &ArrayView1<f32>,
+    ) -> Result<f32> {
+        self.value_function
+            .fit_step(states, &returns.to_vec(), &mut self.value_stepper)
+    }
+
+    /// Estimate V(s)
+    pub fn value(&self, state: &ArrayView1<f32>) -> Result<f32> {
+        self.value_function.predict(state)
     }
 
     /// Compute GAE advantages
@@ -144,7 +218,11 @@ impl Default for MAMLConfig {
     }
 }
 
-/// Model-Agnostic Meta-Learning (MAML) agent
+/// Model-Agnostic Meta-Learning (MAML) agent: the adaptation to a task
+///
+/// The training of the meta-policy itself needs new episodes of the adapted policies and is not
+/// part of this type; for classifiers see
+/// [`MetaContinualLearner`](crate::continual::MetaContinualLearner).
 pub struct MAMLAgent {
     meta_policy: PolicyNetwork,
     config: MAMLConfig,
@@ -171,18 +249,48 @@ impl MAMLAgent {
         self.meta_policy.sample_action(state)
     }
 
-    /// Simulate inner-loop adaptation and return the adapted policy loss
-    pub fn adapt_and_evaluate(&self, support_batch: &ExperienceBatch) -> Result<f32> {
-        // Simplified: compute the policy gradient loss on support data
+    /// The policy after `n_inner_steps` steps with the rate `inner_lr` for a smaller loss
+    /// `-mean(R log π(a|s))` on the support data; the meta-policy stays as it is
+    pub fn adapt(&self, support_batch: &ExperienceBatch) -> Result<PolicyNetwork> {
         let n = support_batch.states.nrows();
-        let mut loss = 0.0f32;
-        for i in 0..n {
-            let s = support_batch.states.row(i);
-            let a = support_batch.actions.row(i);
-            let lp = self.meta_policy.log_prob(&s, &a)?;
-            loss -= lp * support_batch.rewards[i];
+        check_lengths(
+            n,
+            &[support_batch.actions.nrows(), support_batch.rewards.len()],
+        )?;
+        let weights: Vec<f32> = support_batch
+            .rewards
+            .iter()
+            .map(|r| r / n.max(1) as f32)
+            .collect();
+        let mut policy = self.meta_policy.duplicate()?;
+        if n > 0 {
+            for _ in 0..self.config.n_inner_steps {
+                let gradient = policy.score_gradient(
+                    &support_batch.states.view(),
+                    &support_batch.actions.view(),
+                    &weights,
+                    0.0,
+                )?;
+                let mut params = policy.parameter_tensors();
+                stack::add_scaled(&mut params, self.config.inner_lr, &gradient);
+                policy.set_parameter_tensors(&params)?;
+            }
         }
-        Ok(loss / n.max(1) as f32)
+        Ok(policy)
+    }
+
+    /// Adapt to the support data and return the loss of the adapted policy on them
+    pub fn adapt_and_evaluate(&self, support_batch: &ExperienceBatch) -> Result<f32> {
+        let n = support_batch.states.nrows();
+        let log_probs = self
+            .adapt(support_batch)?
+            .log_probs(&support_batch.states.view(), &support_batch.actions.view())?;
+        let gain: f32 = log_probs
+            .iter()
+            .zip(&support_batch.rewards)
+            .map(|(l, r)| l * r)
+            .sum();
+        Ok(-gain / n.max(1) as f32)
     }
 
     /// Configuration accessor
@@ -390,5 +498,58 @@ mod tests {
             .expect("augment ok");
         assert!(augmented.is_finite());
         assert!(augmented >= 1.0, "augmented reward must be ≥ extrinsic");
+    }
+
+    #[test]
+    fn natural_gradient_learns() {
+        let config = NPGConfig {
+            learning_rate: 0.3,
+            ..NPGConfig::default()
+        };
+        let mut npg = NaturalPolicyGradient::new(2, 2, vec![8], false, config).expect("NPG");
+        let states = Array2::from_shape_fn((60, 2), |(i, j)| f32::from(u8::from(i % 2 == j)));
+        let mut mean = 0.0;
+        for _ in 0..100 {
+            let mut actions = Array2::zeros((60, 2));
+            for (state, mut action) in states.outer_iter().zip(actions.outer_iter_mut()) {
+                action.assign(&npg.act(&state).expect("action"));
+            }
+            let rewards = (&states * &actions).sum_axis(Axis(1));
+            mean = rewards.mean().unwrap_or(0.0);
+            let values: Array1<f32> = states
+                .outer_iter()
+                .map(|s| npg.value(&s).expect("value"))
+                .collect();
+            let advantages = &rewards - &values;
+            npg.update(&states.view(), &actions.view(), &advantages.view())
+                .expect("update");
+            npg.update_value(&states.view(), &rewards.view())
+                .expect("value");
+        }
+        assert!(mean > 0.85, "{mean}");
+    }
+
+    #[test]
+    fn adaptation_makes_the_loss_smaller() {
+        let config = MAMLConfig {
+            n_inner_steps: 0,
+            inner_lr: 0.1,
+            ..MAMLConfig::default()
+        };
+        let mut agent = MAMLAgent::new(2, 2, vec![8], false, config).expect("agent");
+        let batch = ExperienceBatch {
+            states: Array2::from_shape_fn((6, 2), |(i, j)| ((i + 2 * j) as f32).sin()),
+            actions: Array2::from_shape_fn((6, 2), |(_, j)| j as f32),
+            rewards: Array1::ones(6),
+            next_states: Array2::zeros((6, 2)),
+            dones: Array1::from_elem(6, true),
+            info: None,
+        };
+        let before = agent.adapt_and_evaluate(&batch).expect("loss");
+        agent.config.n_inner_steps = 20;
+        let after = agent.adapt_and_evaluate(&batch).expect("loss");
+        assert!(after < 0.7 * before, "{before} {after}");
+        agent.config.n_inner_steps = 0;
+        assert_eq!(before, agent.adapt_and_evaluate(&batch).expect("loss"));
     }
 }

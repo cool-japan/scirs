@@ -193,7 +193,7 @@ impl<E: environments::Environment> RLTrainer<E> {
                                 "Cannot get mutable reference to agent".to_string(),
                             )
                         })?;
-                        let _ = agent.update(&batch);
+                        agent.update(&batch)?;
                     }
                 }
 

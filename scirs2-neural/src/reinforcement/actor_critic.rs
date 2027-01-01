@@ -1,13 +1,24 @@
 //! Actor-Critic reinforcement learning algorithms
 
+use crate::continual::stack::Stepper;
 use crate::error::{NeuralError, Result};
 use crate::reinforcement::policy::PolicyNetwork;
+use crate::reinforcement::trpo::check_lengths;
 use crate::reinforcement::value::ValueNetwork;
 use crate::reinforcement::{ExperienceBatch, LossInfo};
+use crate::rl::replay_buffer::{Transition, XorShift64};
+use crate::rl::sac as squashed;
 use oxicode::{config as oxicode_config, serde as oxicode_serde};
 use scirs2_core::ndarray::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// The vectors as the rows of a matrix
+fn rows(vectors: &[Array1<f32>]) -> Result<Array2<f32>> {
+    let views: Vec<_> = vectors.iter().map(|v| v.view()).collect();
+    scirs2_core::ndarray::stack(Axis(0), &views)
+        .map_err(|e| NeuralError::ShapeMismatch(format!("Vectors of different length: {e}")))
+}
 
 /// Base Actor-Critic structure combining a policy (actor) and value function (critic)
 pub struct ActorCritic {
@@ -16,6 +27,8 @@ pub struct ActorCritic {
     actor_lr: f32,
     critic_lr: f32,
     discount_factor: f32,
+    actor_stepper: Stepper,
+    critic_stepper: Stepper,
 }
 
 impl ActorCritic {
@@ -32,12 +45,94 @@ impl ActorCritic {
         let actor = PolicyNetwork::new(state_dim, action_dim, hidden_sizes.clone(), continuous)?;
         let critic = ValueNetwork::new(state_dim, 1, hidden_sizes)?;
         Ok(Self {
+            actor_stepper: Stepper::adam(actor_lr, &actor.parameter_tensors()),
+            critic_stepper: critic.stepper(critic_lr),
             actor,
             critic,
             actor_lr,
             critic_lr,
             discount_factor,
         })
+    }
+
+    /// One step of Adam to larger `Σ_i w_i log π(a_i|s_i) + c H`
+    fn actor_step(
+        &mut self,
+        states: &ArrayView2<f32>,
+        actions: &ArrayView2<f32>,
+        weights: &[f32],
+        entropy_coef: f32,
+    ) -> Result<()> {
+        let mut gradient = self
+            .actor
+            .score_gradient(states, actions, weights, entropy_coef)?;
+        for tensor in &mut gradient {
+            tensor.mapv_inplace(|g| -g);
+        }
+        let mut params = self.actor.parameter_tensors();
+        self.actor_stepper.step(&mut params, &gradient);
+        self.actor.set_parameter_tensors(&params)
+    }
+
+    /// One update of the advantage actor-critic (Mnih et al., 2016, without the asynchronous
+    /// workers) from consecutive steps
+    ///
+    /// The advantage is the discounted sum of the rewards up to the end of the steps, where the
+    /// critic gives the value of the next state, minus the value of the state. Returns the loss
+    /// of the actor, the mean squared error of the critic and the mean entropy before the step.
+    fn learn(
+        &mut self,
+        states: &[Array1<f32>],
+        actions: &[Array1<f32>],
+        rewards: &[f32],
+        dones: &[bool],
+        next_state: &ArrayView1<f32>,
+        entropy_coef: f32,
+    ) -> Result<(f32, f32, f32)> {
+        let n = states.len();
+        check_lengths(n, &[actions.len(), rewards.len(), dones.len()])?;
+        if n == 0 {
+            return Ok((0.0, 0.0, 0.0));
+        }
+        let states = rows(states)?;
+        let actions = rows(actions)?;
+        let values = self.critic.predict_batch(&states.view())?;
+        let mut returns = vec![0.0f32; n];
+        let mut next = self.get_value(next_state)?;
+        for i in (0..n).rev() {
+            next = rewards[i]
+                + if dones[i] {
+                    0.0
+                } else {
+                    self.discount_factor * next
+                };
+            returns[i] = next;
+        }
+        let log_probs = self.actor.log_probs(&states.view(), &actions.view())?;
+        let entropy = self
+            .actor
+            .mean_entropy(&self.actor.outputs(&states.view())?);
+        let weights: Vec<f32> = returns
+            .iter()
+            .zip(&values)
+            .map(|(r, v)| (r - v) / n as f32)
+            .collect();
+        let actor_loss: f32 = -log_probs
+            .iter()
+            .zip(&weights)
+            .map(|(l, w)| l * w)
+            .sum::<f32>();
+        self.actor_step(&states.view(), &actions.view(), &weights, entropy_coef)?;
+        let value_loss =
+            self.critic
+                .fit_step(&states.view(), &returns, &mut self.critic_stepper)?;
+        Ok((actor_loss, value_loss, entropy))
+    }
+
+    /// Start the optimizers again, for parameters from elsewhere
+    fn reset_steppers(&mut self) {
+        self.actor_stepper = Stepper::adam(self.actor_lr, &self.actor.parameter_tensors());
+        self.critic_stepper = self.critic.stepper(self.critic_lr);
     }
 
     /// Sample an action from the actor
@@ -121,9 +216,14 @@ impl A2C {
         })
     }
 
-    /// Update the actor and critic from a trajectory
+    /// Update the actor and critic from a trajectory: one step of Adam for each
     ///
-    /// Returns `(actor_loss, value_loss, entropy_bonus)`
+    /// Returns `(actor_loss, value_loss, entropy_bonus)` before the step, the last two with
+    /// their coefficients.
+    ///
+    /// # Errors
+    ///
+    /// For parts of different length.
     pub fn update(
         &mut self,
         states: &[Array1<f32>],
@@ -132,65 +232,14 @@ impl A2C {
         dones: &[bool],
         next_state: &ArrayView1<f32>,
     ) -> Result<(f32, f32, f32)> {
-        let n = states.len();
-        if n == 0 {
-            return Ok((0.0, 0.0, 0.0));
-        }
-
-        // Critic predictions
-        let values: Vec<f32> = states
-            .iter()
-            .map(|s| self.actor_critic.get_value(&s.view()))
-            .collect::<Result<Vec<_>>>()?;
-        let next_value = self.actor_critic.get_value(next_state)?;
-
-        // Advantages
-        let advantages = self
-            .actor_critic
-            .calculate_advantages(rewards, &values, next_value, dones);
-
-        // Policy loss: -log_prob * advantage
-        let mut actor_loss = 0.0f32;
-        let mut entropy = 0.0f32;
-        for (i, s) in states.iter().enumerate() {
-            let lp = self
-                .actor_critic
-                .actor
-                .log_prob(&s.view(), &actions[i].view())?;
-            actor_loss -= lp * advantages[i];
-            entropy -= lp; // approximate entropy via -log_prob
-        }
-        actor_loss /= n as f32;
-        entropy /= n as f32;
-
-        // Value loss: MSE
-        let next_val = if dones.last().copied().unwrap_or(false) {
-            0.0
-        } else {
-            next_value
-        };
-        let mut returns = vec![0.0f32; n];
-        returns[n - 1] = rewards[n - 1]
-            + if dones[n - 1] {
-                0.0
-            } else {
-                self.actor_critic.discount_factor * next_val
-            };
-        for i in (0..n - 1).rev() {
-            returns[i] = rewards[i]
-                + if dones[i] {
-                    0.0
-                } else {
-                    self.actor_critic.discount_factor * returns[i + 1]
-                };
-        }
-        let value_loss = values
-            .iter()
-            .zip(returns.iter())
-            .map(|(v, r)| (v - r).powi(2))
-            .sum::<f32>()
-            / n as f32;
-
+        let (actor_loss, value_loss, entropy) = self.actor_critic.learn(
+            states,
+            actions,
+            rewards,
+            dones,
+            next_state,
+            self.entropy_coef,
+        )?;
         Ok((
             actor_loss,
             value_loss * self.value_loss_coef,
@@ -204,8 +253,9 @@ impl A2C {
 /// Asynchronous Advantage Actor-Critic (A3C) wrapper
 ///
 /// A3C uses multiple worker threads sharing a global network. This struct holds
-/// the shared global actor-critic; workers are created externally and communicate
-/// gradients back.
+/// the shared global actor-critic. The caller makes the workers, each with its own
+/// environment; they share the struct, and each calls [`update`](A3C::update) with its own
+/// steps whenever it has some.
 pub struct A3C {
     global: Arc<std::sync::Mutex<ActorCritic>>,
     n_workers: usize,
@@ -248,6 +298,26 @@ impl A3C {
             .get_action(state)
     }
 
+    /// Update the global network with consecutive steps of one worker, as [`A2C::update`]
+    /// does without an entropy bonus
+    ///
+    /// Returns the loss of the actor and the mean squared error of the critic.
+    pub fn update(
+        &self,
+        states: &[Array1<f32>],
+        actions: &[Array1<f32>],
+        rewards: &[f32],
+        dones: &[bool],
+        next_state: &ArrayView1<f32>,
+    ) -> Result<(f32, f32)> {
+        let (actor_loss, value_loss, _) = self
+            .global
+            .lock()
+            .map_err(|_| NeuralError::InvalidArgument("A3C lock poisoned".to_string()))?
+            .learn(states, actions, rewards, dones, next_state, 0.0)?;
+        Ok((actor_loss, value_loss))
+    }
+
     /// Number of worker slots
     pub fn n_workers(&self) -> usize {
         self.n_workers
@@ -256,7 +326,10 @@ impl A3C {
 
 // ── PPO ──────────────────────────────────────────────────────────────────────
 
-/// Proximal Policy Optimization (PPO) with clipped surrogate
+/// Steps of [`PPO::train_batch`] with the same batch
+const PPO_EPOCHS: usize = 10;
+
+/// Proximal Policy Optimization (PPO) with clipped surrogate (Schulman et al., 2017)
 pub struct PPO {
     actor_critic: ActorCritic,
     clip_epsilon: f32,
@@ -300,9 +373,18 @@ impl PPO {
         self.actor_critic.get_action(state)
     }
 
-    /// Compute the PPO clipped objective losses
+    /// Update the policy and the critic with ten steps for the clipped objective
     ///
-    /// Returns `(policy_loss, value_loss, entropy_loss)`
+    /// `actions` must come from the present policy, whose probabilities are the old ones in the
+    /// ratios. The advantages and the targets of the critic are those of one step,
+    /// `r + γ V(s') - V(s)` with the present critic.
+    ///
+    /// Returns `(policy_loss, value_loss, entropy_loss)`, the means over the steps, the last
+    /// two with their coefficients.
+    ///
+    /// # Errors
+    ///
+    /// For parts of different length.
     pub fn train_batch(
         &mut self,
         states: &ArrayView2<f32>,
@@ -312,46 +394,57 @@ impl PPO {
         dones: &ArrayView1<bool>,
     ) -> Result<(f32, f32, f32)> {
         let n = states.nrows();
+        check_lengths(
+            n,
+            &[
+                actions.nrows(),
+                rewards.len(),
+                next_states.nrows(),
+                dones.len(),
+            ],
+        )?;
         if n == 0 {
             return Ok((0.0, 0.0, 0.0));
         }
-        let mut policy_loss = 0.0f32;
-        let mut value_loss = 0.0f32;
-        let mut entropy = 0.0f32;
+        let agent = &mut self.actor_critic;
+        let next_values = agent.critic.predict_batch(next_states)?;
+        let targets: Vec<f32> = (0..n)
+            .map(|i| {
+                let future = if dones[i] { 0.0 } else { next_values[i] };
+                rewards[i] + agent.discount_factor * future
+            })
+            .collect();
+        let values = agent.critic.predict_batch(states)?;
+        let old_log_probs = agent.actor.log_probs(states, actions)?;
+        let (low, high) = (1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon);
 
-        for i in 0..n {
-            let s = states.row(i);
-            let a = actions.row(i);
-            let ns = next_states.row(i);
-
-            let v = self.actor_critic.critic.predict(&s)?;
-            let nv = self.actor_critic.critic.predict(&ns)?;
-            let advantage = rewards[i]
-                + if dones[i] {
-                    0.0
-                } else {
-                    self.actor_critic.discount_factor * nv
+        let mut sums = (0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..PPO_EPOCHS {
+            let log_probs = agent.actor.log_probs(states, actions)?;
+            let mut weights = vec![0.0f32; n];
+            for (i, weight) in weights.iter_mut().enumerate() {
+                let advantage = targets[i] - values[i];
+                let ratio = (log_probs[i] - old_log_probs[i]).exp();
+                let free = ratio * advantage;
+                let clipped = ratio.clamp(low, high) * advantage;
+                sums.0 -= free.min(clipped) / n as f32;
+                // Where the clipped term is the smaller one, it is constant.
+                if free <= clipped {
+                    *weight = free / n as f32;
                 }
-                - v;
-
-            let log_prob = self.actor_critic.actor.log_prob(&s, &a)?;
-            let ratio = log_prob.exp(); // simplified: ratio = exp(lp_new - lp_old) ≈ exp(lp_new)
-            let clipped = ratio.clamp(1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon);
-            policy_loss -= (ratio * advantage).min(clipped * advantage);
-            value_loss += (v
-                - (rewards[i]
-                    + if dones[i] {
-                        0.0
-                    } else {
-                        self.actor_critic.discount_factor * nv
-                    }))
-            .powi(2);
-            entropy -= log_prob;
+            }
+            sums.2 += agent.actor.mean_entropy(&agent.actor.outputs(states)?);
+            agent.actor_step(states, actions, &weights, self.entropy_coef)?;
+            sums.1 += agent
+                .critic
+                .fit_step(states, &targets, &mut agent.critic_stepper)?;
         }
-        policy_loss /= n as f32;
-        value_loss = value_loss / n as f32 * self.value_loss_coef;
-        entropy = entropy / n as f32 * self.entropy_coef;
-        Ok((policy_loss, value_loss, entropy))
+        let epochs = PPO_EPOCHS as f32;
+        Ok((
+            sums.0 / epochs,
+            sums.1 / epochs * self.value_loss_coef,
+            sums.2 / epochs * self.entropy_coef,
+        ))
     }
 
     /// Clip epsilon accessor
@@ -397,6 +490,7 @@ impl PPO {
         self.clip_epsilon = snapshot.clip_epsilon;
         self.entropy_coef = snapshot.entropy_coef;
         self.value_loss_coef = snapshot.value_loss_coef;
+        self.actor_critic.reset_steppers();
         Ok(())
     }
 }
@@ -423,6 +517,7 @@ pub struct SACConfig {
     pub hidden_sizes: Vec<usize>,
     pub actor_lr: f32,
     pub critic_lr: f32,
+    /// Entropy temperature, which stays fixed
     pub alpha: f32,
     pub gamma: f32,
     pub tau: f32,
@@ -444,42 +539,89 @@ impl Default for SACConfig {
 }
 
 /// Soft Actor-Critic (maximum-entropy RL, Haarnoja et al. 2018)
+///
+/// The algorithm of [`rl::sac::SAC`](crate::rl::sac::SAC) for batches from elsewhere, with a
+/// fixed temperature: two critics with target networks, and a policy whose actions are `tanh` of
+/// normally distributed values, so that they are between -1 and 1.
 pub struct SAC {
-    actor: PolicyNetwork,
-    q1: ValueNetwork,
-    q2: ValueNetwork,
+    agent: squashed::SAC<f64>,
     config: SACConfig,
 }
 
 impl SAC {
     /// Create a new SAC agent
+    ///
+    /// # Errors
+    ///
+    /// For a dimension of zero, and for a temperature that is not positive.
     pub fn new(config: SACConfig) -> Result<Self> {
-        // State + action concatenated as Q-network input
-        let q_input_dim = config.state_dim + config.action_dim;
-        let actor = PolicyNetwork::new(
+        if config.state_dim == 0 || config.action_dim == 0 || config.hidden_sizes.contains(&0) {
+            return Err(NeuralError::InvalidArchitecture(
+                "All dimensions must be positive".to_string(),
+            ));
+        }
+        if config.alpha.is_nan() || config.alpha <= 0.0 {
+            return Err(NeuralError::InvalidArgument(format!(
+                "The temperature must be positive, not {}",
+                config.alpha
+            )));
+        }
+        let agent = squashed::SAC::new(
             config.state_dim,
             config.action_dim,
-            config.hidden_sizes.clone(),
-            true,
-        )?;
-        let q1 = ValueNetwork::new(q_input_dim, 1, config.hidden_sizes.clone())?;
-        let q2 = ValueNetwork::new(q_input_dim, 1, config.hidden_sizes.clone())?;
-        Ok(Self {
-            actor,
-            q1,
-            q2,
-            config,
-        })
+            squashed::SACConfig {
+                // The batches come from the caller.
+                buffer_size: 1,
+                gamma: f64::from(config.gamma),
+                tau: f64::from(config.tau),
+                alpha: f64::from(config.alpha),
+                auto_alpha: false,
+                actor_lr: f64::from(config.actor_lr),
+                critic_lr: f64::from(config.critic_lr),
+                hidden_dims: config.hidden_sizes.clone(),
+                ..Default::default()
+            },
+        );
+        Ok(Self { agent, config })
     }
 
-    /// Select an action
+    fn check(&self, what: &str, found: usize, expected: usize) -> Result<()> {
+        if found != expected {
+            return Err(NeuralError::ShapeMismatch(format!(
+                "{what} with {found} entries instead of {expected}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sample an action between -1 and 1 in every dimension
     pub fn act(&self, state: &ArrayView1<f32>) -> Result<Array1<f32>> {
-        self.actor.sample_action(state)
+        self.check("A state", state.len(), self.config.state_dim)?;
+        let mut rng = XorShift64::new(scirs2_core::random::random::<u64>());
+        let states = state.mapv(f64::from).insert_axis(Axis(0));
+        let (actions, _) = self.agent.actor.sample(&states, &mut rng);
+        Ok(actions.row(0).mapv(|a| a as f32))
     }
 
-    /// Update from a batch of experiences
+    /// One step for the critics, the policy and the target networks from a batch of experiences
+    ///
+    /// The losses are those before the step; `entropy_loss` is an estimate of the entropy of the
+    /// policy, and `total_loss` the sum of the other two.
+    ///
+    /// # Errors
+    ///
+    /// For parts of different length or dimension.
     pub fn update(&mut self, batch: &ExperienceBatch) -> Result<LossInfo> {
         let n = batch.states.nrows();
+        check_lengths(
+            n,
+            &[
+                batch.actions.nrows(),
+                batch.rewards.len(),
+                batch.next_states.nrows(),
+                batch.dones.len(),
+            ],
+        )?;
         if n == 0 {
             return Ok(LossInfo {
                 policy_loss: Some(0.0),
@@ -489,41 +631,28 @@ impl SAC {
                 metrics: std::collections::HashMap::new(),
             });
         }
-        // Simplified SAC update: compute soft value and policy losses
-        let mut actor_loss = 0.0f32;
-        let mut critic_loss = 0.0f32;
-        let mut entropy = 0.0f32;
-
-        for i in 0..n {
-            let s = batch.states.row(i);
-            let a = batch.actions.row(i);
-            // Actor loss: -Q(s, π(s)) + α * log π(s)
-            let log_prob = self.actor.log_prob(&s, &a)?;
-            // Compute Q-value estimate (simplified: use V-net as proxy)
-            let sa_dim = s.len() + a.len();
-            let sa: Array1<f32> = Array1::from_iter(s.iter().chain(a.iter()).cloned());
-            let sa_batch = sa.insert_axis(Axis(0));
-            if sa_batch.shape()[1] == self.q1.output_dim() + sa_dim {
-                // Proper Q evaluation skipped (dimension mismatch would be a bug)
-            }
-            actor_loss += -log_prob; // simplified: maximize log prob
-            entropy -= log_prob;
-            critic_loss += (batch.rewards[i]).powi(2); // placeholder
-        }
-        actor_loss /= n as f32;
-        critic_loss /= n as f32;
-        entropy /= n as f32;
-
-        let total = actor_loss + critic_loss + self.config.alpha * entropy;
-        let mut metrics = std::collections::HashMap::new();
-        metrics.insert("entropy".to_string(), entropy);
-
+        self.check("States", batch.states.ncols(), self.config.state_dim)?;
+        self.check(
+            "Next states",
+            batch.next_states.ncols(),
+            self.config.state_dim,
+        )?;
+        self.check("Actions", batch.actions.ncols(), self.config.action_dim)?;
+        let info = self.agent.train_on(Transition {
+            states: batch.states.mapv(f64::from),
+            actions: batch.actions.mapv(f64::from),
+            rewards: batch.rewards.mapv(f64::from),
+            next_states: batch.next_states.mapv(f64::from),
+            dones: batch.dones.clone(),
+        });
+        let (policy, value) = (info.actor_loss as f32, info.critic_loss as f32);
+        let entropy = info.entropy as f32;
         Ok(LossInfo {
-            policy_loss: Some(actor_loss),
-            value_loss: Some(critic_loss),
+            policy_loss: Some(policy),
+            value_loss: Some(value),
             entropy_loss: Some(entropy),
-            total_loss: total,
-            metrics,
+            total_loss: policy + value,
+            metrics: std::collections::HashMap::from([("entropy".to_string(), entropy)]),
         })
     }
 
@@ -691,5 +820,122 @@ mod tests {
 
         // Clean up
         let _ = std::fs::remove_file(path);
+    }
+
+    /// States of two kinds; the reward is 1 for the action with the index of the kind
+    fn play(act: impl Fn(&ArrayView1<f32>) -> Array1<f32>) -> [Array2<f32>; 2] {
+        let states = Array2::from_shape_fn((50, 2), |(i, j)| f32::from(u8::from(i % 2 == j)));
+        let mut actions = Array2::zeros((50, 2));
+        for (state, mut action) in states.outer_iter().zip(actions.outer_iter_mut()) {
+            action.assign(&act(&state));
+        }
+        [states, actions]
+    }
+
+    fn mean_reward(states: &Array2<f32>, actions: &Array2<f32>) -> f32 {
+        (states * actions).sum() / states.nrows() as f32
+    }
+
+    fn vectors(matrix: &Array2<f32>) -> Vec<Array1<f32>> {
+        matrix.outer_iter().map(|r| r.to_owned()).collect()
+    }
+
+    #[test]
+    fn a2c_a3c_and_ppo_learn() {
+        let mut a2c = A2C::new(2, 2, vec![16], false, 0.01, 0.01, 0.9, 1e-3, 0.5).expect("A2C");
+        let a3c = A3C::new(2, 2, vec![16], false, 0.01, 0.01, 0.9, 2).expect("A3C");
+        let mut ppo =
+            PPO::new(2, 2, vec![16], false, 0.01, 0.01, 0.9, 0.2, 1e-3, 0.5).expect("PPO");
+        let dones = [true; 50];
+        for _ in 0..200 {
+            let [states, actions] = play(|s| a2c.actor_critic.get_action(s).expect("action"));
+            let rewards = (&states * &actions).sum_axis(Axis(1)).to_vec();
+            let (s, a) = (vectors(&states), vectors(&actions));
+            a2c.update(&s, &a, &rewards, &dones, &states.row(0))
+                .expect("update");
+
+            let [states, actions] = play(|s| a3c.get_action(s).expect("action"));
+            let rewards = (&states * &actions).sum_axis(Axis(1)).to_vec();
+            let (s, a) = (vectors(&states), vectors(&actions));
+            a3c.update(&s, &a, &rewards, &dones, &states.row(0))
+                .expect("update");
+        }
+        for _ in 0..40 {
+            let [states, actions] = play(|s| ppo.act(s).expect("action"));
+            let rewards = (&states * &actions).sum_axis(Axis(1));
+            ppo.train_batch(
+                &states.view(),
+                &actions.view(),
+                &rewards.view(),
+                &states.view(),
+                &Array1::from_elem(50, true).view(),
+            )
+            .expect("update");
+        }
+        let [s, a] = play(|s| a2c.actor_critic.get_action(s).expect("action"));
+        assert!(mean_reward(&s, &a) > 0.85);
+        let [s, a] = play(|s| a3c.get_action(s).expect("action"));
+        assert!(mean_reward(&s, &a) > 0.85);
+        let [s, a] = play(|s| ppo.act(s).expect("action"));
+        assert!(mean_reward(&s, &a) > 0.85);
+        let value = ppo.actor_critic.get_value(&s.row(0)).expect("value");
+        assert!((value - 1.0).abs() < 0.2, "{value}");
+    }
+
+    #[test]
+    fn returns_reach_back_through_the_steps() {
+        // The critic learns 0.5², 0.5 and 1 from the only reward at the end.
+        let mut a2c = A2C::new(3, 2, vec![16], false, 1e-3, 0.01, 0.5, 0.0, 1.0).expect("A2C");
+        let states: Vec<Array1<f32>> = vectors(&Array2::eye(3));
+        let actions = vec![array![1.0f32, 0.0]; 3];
+        let mut loss = f32::NAN;
+        for _ in 0..600 {
+            let result = a2c.update(
+                &states,
+                &actions,
+                &[0.0, 0.0, 1.0],
+                &[false, false, true],
+                &states[0].view(),
+            );
+            loss = result.expect("update").1;
+        }
+        assert!(loss < 1e-4, "{loss}");
+        for (state, value) in states.iter().zip([0.25, 0.5, 1.0]) {
+            let found = a2c.actor_critic.get_value(&state.view()).expect("value");
+            assert!((found - value).abs() < 0.03, "{found} {value}");
+        }
+    }
+
+    #[test]
+    fn sac_learns_from_batches() {
+        let config = SACConfig {
+            state_dim: 1,
+            action_dim: 1,
+            hidden_sizes: vec![16],
+            actor_lr: 5e-3,
+            critic_lr: 1e-2,
+            alpha: 0.02,
+            ..SACConfig::default()
+        };
+        let mut sac = SAC::new(config).expect("SAC");
+        let actions = Array2::from_shape_fn((40, 1), |(i, _)| i as f32 / 20.0 - 0.975);
+        let batch = ExperienceBatch {
+            states: Array2::ones((40, 1)),
+            rewards: actions.iter().map(|a| -(a + 0.5) * (a + 0.5)).collect(),
+            actions,
+            next_states: Array2::ones((40, 1)),
+            dones: Array1::from_elem(40, true),
+            info: None,
+        };
+        for _ in 0..1500 {
+            sac.update(&batch).expect("update");
+        }
+        let state = array![1.0f32];
+        let mean = (0..300)
+            .map(|_| sac.act(&state.view()).expect("action")[0])
+            .sum::<f32>()
+            / 300.0;
+        assert!((mean + 0.5).abs() < 0.1, "{mean}");
+        assert!(sac.act(&array![1.0f32, 2.0].view()).is_err());
     }
 }
