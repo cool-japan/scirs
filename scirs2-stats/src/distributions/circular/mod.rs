@@ -12,3 +12,13 @@ pub mod wrapped_cauchy;
 
 pub use von_mises::*;
 pub use wrapped_cauchy::*;
+
+/// The angle equivalent to `x` in `[-π, π]`
+fn wrap_to_pi(x: f64) -> f64 {
+    use std::f64::consts::PI;
+    if x.abs() <= PI {
+        return x;
+    }
+    let wrapped = x - 2.0 * PI * (x / (2.0 * PI)).round();
+    wrapped.clamp(-PI, PI)
+}
