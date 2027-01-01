@@ -144,32 +144,48 @@ pub(crate) fn fit_robust_arma(
     let mut rejected = vec![false; n];
     loop {
         let mut errors = vec![0.0; n];
-        for t in first..n {
-            let past: f64 = (1..=p).map(|i| -ar[i] * cleaned[t - i]).sum();
-            let noise: f64 = (1..=q).map(|i| ma[i] * errors[t - i]).sum();
-            let prediction = past + noise;
-            residuals[t] = x[t] - prediction;
-            let size = residuals[t] / scale;
-            weights[t] = if size == 0.0 {
-                1.0
-            } else {
-                weight(size).clamp(0.0, 1.0)
-            };
-            // A sample on the border would change its side for ever
-            if changes.len() < 20 {
-                rejected[t] = size.abs() > OUTLIER;
+        // With a scale that is too small for the present model, one rejected sample leads to the next, because the
+        // predictions follow each other instead of the signal. Then the samples themselves are used, with the scale of their errors.
+        for replace in [true, false] {
+            errors.fill(0.0);
+            if !replace {
+                let model = |t: usize| (0..=p).map(|i| ar[i] * x[t - i]).sum::<f64>();
+                let mut plain = vec![0.0; n];
+                for t in first..n {
+                    plain[t] = model(t) - (1..=q).map(|i| ma[i] * plain[t - i]).sum::<f64>();
+                }
+                scale = scale_of(&plain[first..]).max(scale);
             }
-            (cleaned[t], errors[t]) = if rejected[t] {
-                (prediction, 0.0)
-            } else {
-                (x[t], residuals[t])
-            };
-        }
-        let missing = rejected.iter().filter(|r| **r).count();
-        if 2 * missing > n {
-            return Err(SignalError::ComputationError(
-                "More than half of the samples are outliers of the model".to_string(),
-            ));
+            for t in first..n {
+                let past: f64 = (1..=p).map(|i| -ar[i] * cleaned[t - i]).sum();
+                let noise: f64 = (1..=q).map(|i| ma[i] * errors[t - i]).sum();
+                let prediction = past + noise;
+                residuals[t] = x[t] - prediction;
+                let size = residuals[t] / scale;
+                weights[t] = if size == 0.0 {
+                    1.0
+                } else {
+                    weight(size).clamp(0.0, 1.0)
+                };
+                // A sample on the border would change its side for ever
+                if changes.len() < 20 {
+                    rejected[t] = size.abs() > OUTLIER;
+                }
+                (cleaned[t], errors[t]) = if rejected[t] && replace {
+                    (prediction, 0.0)
+                } else {
+                    (x[t], residuals[t])
+                };
+            }
+            let missing = rejected.iter().filter(|r| **r).count();
+            if 2 * missing <= n {
+                break;
+            }
+            if !replace {
+                return Err(SignalError::ComputationError(
+                    "More than half of the samples are outliers of the model".to_string(),
+                ));
+            }
         }
         if converged || changes.len() >= max_iterations {
             break;
@@ -280,5 +296,23 @@ mod tests {
             let outlier = fit.residuals[t].abs() > 5.0 * fit.scale;
             assert_eq!(outlier, t % 40 == 20, "{t}");
         }
+    }
+
+    /// A transient into a sine: its model without errors, 1, -2 cos(0.1), 1, has roots on the unit circle, which
+    /// `stabilised` moves to the radius 0.98
+    #[test]
+    fn signal_without_noise() {
+        let mut x = vec![1.0, 0.5];
+        for i in 2..256 {
+            x.push(0.6 * x[i - 1] - 0.2 * x[i - 2] + 0.1 * (i as f64 * 0.1).sin());
+        }
+        let weight = |r: f64| (1.345 / r.abs()).min(1.0);
+        let fit = fit_robust_arma(&x, (2, 0), &weight, &mad, 200, 1e-6).expect("fit");
+        assert!(
+            (fit.ar[1] + 1.96 * 0.1_f64.cos()).abs() < 1e-3,
+            "{:?}",
+            fit.ar
+        );
+        assert!((fit.ar[2] - 0.98 * 0.98).abs() < 1e-3, "{:?}", fit.ar);
     }
 }
