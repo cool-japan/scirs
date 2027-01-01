@@ -320,4 +320,575 @@ mod tests {
             "effective length should exactly match the thresholded non-zero span"
         );
     }
+
+    fn configuration(mode: &str, scale: &str, mfft: usize, shift: Option<isize>) -> StftConfig {
+        StftConfig {
+            fft_mode: Some(mode.to_string()),
+            mfft: Some(mfft),
+            dual_win: None,
+            scale_to: Some(scale.to_string()),
+            phase_shift: shift,
+        }
+    }
+
+    const MODES: [&str; 4] = ["twosided", "centered", "onesided", "onesided2x"];
+    const SCALES: [&str; 3] = ["none", "magnitude", "psd"];
+
+    /// Exact for each mode, scale, length of the transform and hop, and for given windows
+    #[test]
+    fn inverse_gives_the_signal() {
+        let signal = crate::prediction_error::tests::noise(50, 4);
+        let win: Vec<f64> = (0..9).map(|i| 0.3 + (i * i % 5) as f64).collect();
+        let check = |stft: &ShortTimeFft, case: &str| {
+            assert!(stft.invertible());
+            let matrix = stft.stft(&signal).expect("stft");
+            let found = stft.istft(&matrix, Some(0), Some(50)).expect("istft");
+            assert_eq!(found.len(), 50);
+            for (a, b) in found.iter().zip(&signal) {
+                assert!((a - b).abs() < 1e-13, "{case} {a} {b}");
+            }
+        };
+        for mode in MODES {
+            for scale in SCALES {
+                for mfft in [9, 12, 15] {
+                    for (hop, shift) in [(1, None), (4, Some(0)), (5, Some(-3)), (9, Some(20))] {
+                        let config = Some(configuration(mode, scale, mfft, shift));
+                        let case = format!("{mode} {scale} {mfft} {hop}");
+                        let plain = ShortTimeFft::new(&win, hop, 3.0, config.clone());
+                        check(&plain.expect("stft"), &case);
+                        let equal =
+                            ShortTimeFft::from_win_equals_dual(&win, hop, 3.0, config.clone());
+                        let equal = equal.expect("stft");
+                        assert_eq!(Some(&equal.win), equal.dual_win.as_ref());
+                        check(&equal, &case);
+                        let from_dual = ShortTimeFft::from_dual(&win, hop, 3.0, config.clone());
+                        check(&from_dual.expect("stft"), &case);
+                        let given = StftConfig {
+                            dual_win: Some(vec![1.0; 9]),
+                            ..config.unwrap_or_default()
+                        };
+                        let given = ShortTimeFft::new(&win, hop, 3.0, Some(given));
+                        check(&given.expect("stft"), &case);
+                    }
+                }
+            }
+        }
+        let gaps = ShortTimeFft::new(&win, 10, 1.0, None).expect("stft");
+        assert!(!gaps.invertible());
+        let matrix = gaps.stft(&signal).expect("stft");
+        assert!(gaps.istft(&matrix, None, None).is_err());
+    }
+
+    /// SciPy: `ShortTimeFFT(...).stft(x)[q, 2]` and `.f[q]` for some `q`
+    #[test]
+    fn same_as_scipy() {
+        let x = [1.0, -2.0, 0.5, 3.0, 1.5, 0.0, 2.0, -1.0, 0.25, 4.0, 1.0];
+        let win = [0.5, 1.0, 2.0, 1.5, 0.25];
+        let cases: [(&str, &str, usize, Option<isize>, usize, [f64; 3]); 66] = [
+            (
+                "twosided",
+                "none",
+                5,
+                None,
+                3,
+                [3.5142460849215005, 1.9327078328384135, -1.2000000000000002],
+            ),
+            (
+                "twosided",
+                "none",
+                5,
+                Some(0),
+                1,
+                [1.0646526158592895, -6.108394199381939, 0.6000000000000001],
+            ),
+            (
+                "twosided",
+                "none",
+                5,
+                Some(-3),
+                4,
+                [2.7291019662496847, -5.567581822058034, -0.6000000000000001],
+            ),
+            ("twosided", "none", 8, None, 4, [-0.625, -0.0, -1.5]),
+            (
+                "twosided",
+                "none",
+                8,
+                Some(0),
+                7,
+                [2.767766952966369, 4.471194077712559, -0.375],
+            ),
+            ("twosided", "none", 8, Some(-3), 2, [-0.125, 6.5, 0.75]),
+            (
+                "twosided",
+                "magnitude",
+                5,
+                None,
+                1,
+                [-0.8479516352231428, 0.822096687471361, 0.6000000000000001],
+            ),
+            (
+                "twosided",
+                "magnitude",
+                5,
+                Some(0),
+                4,
+                [0.20279097444938848, 1.1635036570251311, -0.6000000000000001],
+            ),
+            (
+                "twosided",
+                "magnitude",
+                5,
+                Some(-3),
+                2,
+                [-0.757924184047559, -0.09562448375534627, 1.2000000000000002],
+            ),
+            (
+                "twosided",
+                "magnitude",
+                8,
+                None,
+                6,
+                [-0.023809523809523808, -1.2380952380952381, -0.75],
+            ),
+            (
+                "twosided",
+                "magnitude",
+                8,
+                Some(0),
+                1,
+                [0.5271937053269273, -0.8516560148023922, 0.375],
+            ),
+            (
+                "twosided",
+                "magnitude",
+                8,
+                Some(-3),
+                4,
+                [-0.11904761904761907, -0.0, -1.5],
+            ),
+            (
+                "twosided",
+                "psd",
+                5,
+                None,
+                4,
+                [
+                    -0.9346242910884696,
+                    -0.9061266018219354,
+                    -0.6000000000000001,
+                ],
+            ),
+            (
+                "twosided",
+                "psd",
+                5,
+                Some(0),
+                2,
+                [-0.1579110964501972, -0.8270776074913014, 1.2000000000000002],
+            ),
+            (
+                "twosided",
+                "psd",
+                5,
+                Some(-3),
+                0,
+                [0.9185117918925866, -0.0, 0.0],
+            ),
+            (
+                "twosided",
+                "psd",
+                8,
+                None,
+                0,
+                [0.9185117918925866, -0.0, 0.0],
+            ),
+            (
+                "twosided",
+                "psd",
+                8,
+                Some(0),
+                3,
+                [-0.16118925708001156, -0.9911936987868412, 1.125],
+            ),
+            (
+                "twosided",
+                "psd",
+                8,
+                Some(-3),
+                6,
+                [-0.02624319405407391, -1.3646460908118427, -0.75],
+            ),
+            ("centered", "none", 5, None, 2, [4.375, -0.0, 0.0]),
+            (
+                "centered",
+                "none",
+                5,
+                Some(0),
+                0,
+                [-0.7521526158592896, 3.9394862044379697, -1.2000000000000002],
+            ),
+            (
+                "centered",
+                "none",
+                5,
+                Some(-3),
+                3,
+                [2.7291019662496847, 5.567581822058034, 0.6000000000000001],
+            ),
+            ("centered", "none", 8, None, 2, [-0.125, -6.5, -0.75]),
+            (
+                "centered",
+                "none",
+                8,
+                Some(0),
+                5,
+                [2.767766952966369, -4.471194077712559, 0.375],
+            ),
+            ("centered", "none", 8, Some(-3), 0, [-0.625, -0.0, -1.5]),
+            (
+                "centered",
+                "magnitude",
+                5,
+                None,
+                0,
+                [0.6693802066517143, 0.368134825302555, -1.2000000000000002],
+            ),
+            (
+                "centered",
+                "magnitude",
+                5,
+                Some(0),
+                3,
+                [0.20279097444938848, -1.1635036570251311, 0.6000000000000001],
+            ),
+            (
+                "centered",
+                "magnitude",
+                5,
+                Some(-3),
+                1,
+                [0.5198289459523209, -1.0604917756301016, -0.6000000000000001],
+            ),
+            (
+                "centered",
+                "magnitude",
+                8,
+                None,
+                4,
+                [0.8333333333333333, -0.0, 0.0],
+            ),
+            (
+                "centered",
+                "magnitude",
+                8,
+                Some(0),
+                7,
+                [-0.1462413243745464, -0.8992750624214398, 1.125],
+            ),
+            (
+                "centered",
+                "magnitude",
+                8,
+                Some(-3),
+                2,
+                [-0.023809523809523808, -1.2380952380952381, -0.75],
+            ),
+            (
+                "centered",
+                "psd",
+                5,
+                None,
+                3,
+                [-0.9346242910884696, 0.9061266018219354, 0.6000000000000001],
+            ),
+            (
+                "centered",
+                "psd",
+                5,
+                Some(0),
+                1,
+                [0.2235190815853819, 1.2824301946652767, -0.6000000000000001],
+            ),
+            (
+                "centered",
+                "psd",
+                5,
+                Some(-3),
+                4,
+                [
+                    -0.8353947604898999,
+                    -0.10539865910751206,
+                    1.2000000000000002,
+                ],
+            ),
+            (
+                "centered",
+                "psd",
+                8,
+                None,
+                6,
+                [-0.02624319405407391, 1.3646460908118427, 0.75],
+            ),
+            (
+                "centered",
+                "psd",
+                8,
+                Some(0),
+                1,
+                [-0.16118925708001156, 0.9911936987868412, -1.125],
+            ),
+            (
+                "centered",
+                "psd",
+                8,
+                Some(-3),
+                4,
+                [0.9185117918925866, -0.0, 0.0],
+            ),
+            ("onesided", "none", 5, None, 0, [4.375, 0.0, 0.0]),
+            ("onesided", "none", 5, Some(0), 0, [4.375, 0.0, 0.0]),
+            ("onesided", "none", 5, Some(-3), 0, [4.375, 0.0, 0.0]),
+            ("onesided", "none", 8, None, 0, [4.375, 0.0, 0.0]),
+            (
+                "onesided",
+                "none",
+                8,
+                Some(0),
+                3,
+                [-0.7677669529663687, -4.721194077712559, 1.125],
+            ),
+            (
+                "onesided",
+                "none",
+                8,
+                Some(-3),
+                1,
+                [4.471194077712559, 2.767766952966369, 0.375],
+            ),
+            (
+                "onesided",
+                "magnitude",
+                5,
+                None,
+                0,
+                [0.8333333333333331, 0.0, 0.0],
+            ),
+            (
+                "onesided",
+                "magnitude",
+                5,
+                Some(0),
+                0,
+                [0.8333333333333333, 0.0, 0.0],
+            ),
+            (
+                "onesided",
+                "magnitude",
+                5,
+                Some(-3),
+                0,
+                [0.8333333333333333, 0.0, 0.0],
+            ),
+            (
+                "onesided",
+                "magnitude",
+                8,
+                None,
+                3,
+                [0.8992750624214398, -0.1462413243745464, 1.125],
+            ),
+            (
+                "onesided",
+                "magnitude",
+                8,
+                Some(0),
+                1,
+                [0.5271937053269273, -0.8516560148023922, 0.375],
+            ),
+            (
+                "onesided",
+                "magnitude",
+                8,
+                Some(-3),
+                4,
+                [-0.11904761904761907, 0.0, 1.5],
+            ),
+            (
+                "onesided",
+                "psd",
+                5,
+                None,
+                0,
+                [0.9185117918925866, 0.0, 0.0],
+            ),
+            (
+                "onesided",
+                "psd",
+                5,
+                Some(0),
+                0,
+                [0.9185117918925865, 0.0, 0.0],
+            ),
+            (
+                "onesided",
+                "psd",
+                5,
+                Some(-3),
+                0,
+                [0.9185117918925866, 0.0, 0.0],
+            ),
+            (
+                "onesided",
+                "psd",
+                8,
+                None,
+                1,
+                [-0.9387073106786933, -0.581080361945194, 0.375],
+            ),
+            (
+                "onesided",
+                "psd",
+                8,
+                Some(0),
+                4,
+                [-0.13121597027036958, 0.0, 1.5],
+            ),
+            (
+                "onesided",
+                "psd",
+                8,
+                Some(-3),
+                2,
+                [-0.02624319405407391, 1.3646460908118427, 0.75],
+            ),
+            (
+                "onesided2x",
+                "magnitude",
+                5,
+                None,
+                0,
+                [0.8333333333333331, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "magnitude",
+                5,
+                Some(0),
+                0,
+                [0.8333333333333333, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "magnitude",
+                5,
+                Some(-3),
+                0,
+                [0.8333333333333333, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "magnitude",
+                8,
+                None,
+                4,
+                [-0.11904761904761907, 0.0, 1.5],
+            ),
+            (
+                "onesided2x",
+                "magnitude",
+                8,
+                Some(0),
+                2,
+                [0.047619047619047616, -2.4761904761904763, 0.75],
+            ),
+            (
+                "onesided2x",
+                "magnitude",
+                8,
+                Some(-3),
+                0,
+                [0.8333333333333333, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "psd",
+                5,
+                None,
+                0,
+                [0.9185117918925866, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "psd",
+                5,
+                Some(0),
+                0,
+                [0.9185117918925865, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "psd",
+                5,
+                Some(-3),
+                0,
+                [0.9185117918925866, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "psd",
+                8,
+                None,
+                2,
+                [-0.03711348095126029, 1.9299010094655344, 0.75],
+            ),
+            (
+                "onesided2x",
+                "psd",
+                8,
+                Some(0),
+                0,
+                [0.9185117918925866, 0.0, 0.0],
+            ),
+            (
+                "onesided2x",
+                "psd",
+                8,
+                Some(-3),
+                3,
+                [-1.4017595717631033, 0.22795603347139579, 1.125],
+            ),
+        ];
+        for (mode, scale, mfft, shift, q, [re, im, f]) in cases {
+            let config = configuration(mode, scale, mfft, shift);
+            let stft = ShortTimeFft::new(&win, 2, 3.0, Some(config)).expect("stft");
+            let found = stft.stft(&x).expect("stft")[[q, 2]];
+            let case = format!("{mode} {scale} {mfft} {shift:?} {q}");
+            assert!((found.re - re).abs() < 1e-13, "{case} {found} {re}");
+            assert!((found.im - im).abs() < 1e-13, "{case} {found} {im}");
+            assert!((stft.f()[q] - f).abs() < 1e-14, "{case}");
+        }
+    }
+
+    #[test]
+    fn chunks_give_the_same_matrix() {
+        let signal = crate::prediction_error::tests::noise(1003, 9);
+        let window = window::hann(64, false).expect("window");
+        for (hop, size) in [(16, 100), (16, 64), (7, 90), (50, 300), (16, 5000)] {
+            let config = MemoryEfficientStftConfig {
+                chunk_size: Some(size),
+                parallel: true,
+                magnitude_only: true,
+                ..Default::default()
+            };
+            let chunked = MemoryEfficientStft::new(&window, hop, 1.0, None, config).expect("stft");
+            let plain = ShortTimeFft::new(&window, hop, 1.0, None).expect("stft");
+            let expected = plain.stft(&signal).expect("stft");
+            assert_eq!(chunked.stft_chunked(&signal).expect("stft"), expected);
+            let parallel = chunked.stft_parallel_chunked(&signal).expect("stft");
+            assert_eq!(parallel, expected);
+            let powers = chunked.spectrogram_chunked(&signal).expect("powers");
+            assert_eq!(powers, plain.spectrogram(&signal).expect("powers"));
+        }
+    }
 }

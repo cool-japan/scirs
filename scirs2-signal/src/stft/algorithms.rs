@@ -41,66 +41,53 @@ impl ShortTimeFft {
             })
             .collect::<SignalResult<Vec<_>>>()?;
 
-        // Create padded signal with zeros
-        let k_min = self.k_min();
-        let k_max = self.k_max(x.len());
-        let signal_len = (k_max - k_min) as usize;
+        self.frames(&x_f64, self.p_min()..self.p_max(x.len()))
+    }
 
-        let mut padded_signal = Array1::zeros(signal_len);
-
-        // Copy input signal to padded signal
-        for (i, &val) in x_f64.iter().enumerate() {
-            let idx = (i as isize - k_min) as usize;
-            if idx < signal_len {
-                padded_signal[idx] = val;
-            }
-        }
-
-        // Calculate number of time frames
-        let p_min = self.p_min();
-        let p_max = self.p_max(x.len());
-        let p_num = (p_max - p_min) as usize;
-
-        // Initialize STFT matrix
-        let f_pts = self.f_pts();
-        let mut stft_matrix = Array2::zeros((f_pts, p_num));
-
-        // Apply window and FFT for each frame
-        for (p_idx, p) in (p_min..p_max).enumerate() {
-            // Get start index for this frame
-            let start = (p * self.hop as isize - k_min) as usize;
-
-            // Extract frame
+    /// The slices with the given numbers; the signal is 0 outside
+    pub(super) fn frames(
+        &self,
+        x: &[f64],
+        slices: std::ops::Range<isize>,
+    ) -> SignalResult<Array2<Complex64>> {
+        let count = (slices.end - slices.start).max(0) as usize;
+        let mut matrix = Array2::zeros((self.f_pts(), count));
+        for (mut column, p) in matrix.columns_mut().into_iter().zip(slices) {
+            let start = p * self.hop as isize - self.m_num_mid as isize;
             let mut frame = Array1::zeros(self.mfft);
-            for (i, win_i) in self.win.iter().enumerate().take(self.m_num) {
-                if start + i < signal_len {
-                    frame[i] = padded_signal[start + i] * win_i;
+            for (i, w) in self.win.iter().enumerate() {
+                let place = start + i as isize;
+                if place >= 0 && (place as usize) < x.len() {
+                    frame[self.place_in_frame(i)] = x[place as usize] * w;
                 }
             }
-
-            // Apply FFT
-            let frame_spectrum = self.fft(&frame)?;
-
-            // Add to STFT matrix
-            for (q, &val) in frame_spectrum.iter().enumerate() {
-                if q < f_pts {
-                    stft_matrix[[q, p_idx]] = val;
-                }
-            }
+            column.assign(&self.fft(&frame)?);
         }
+        Ok(matrix)
+    }
 
-        // Apply scaling if needed
-        if self.scaling != ScalingMode::None {
-            let scale_factor = match self.scaling {
-                ScalingMode::Magnitude => 1.0 / self.win.mapv(|x| x * x).sum().sqrt(),
-                ScalingMode::Psd => 1.0 / self.win.mapv(|x| x * x).sum(),
-                _ => 1.0,
-            };
+    /// Place of a sample of the window in the frame that is transformed
+    fn place_in_frame(&self, i: usize) -> usize {
+        let shift = self.phase_shift.map_or(0, |shift| {
+            (shift + self.m_num_mid as isize).rem_euclid(self.m_num as isize) as usize
+        });
+        (i + self.mfft - shift) % self.mfft
+    }
 
-            stft_matrix.mapv_inplace(|x| x * scale_factor);
+    /// Factors of the frequencies `q` in the matrix
+    fn factor(&self, q: usize) -> f64 {
+        let scale = match self.scaling {
+            ScalingMode::None => 1.0,
+            ScalingMode::Magnitude => 1.0 / self.win.sum().abs(),
+            ScalingMode::Psd => 1.0 / (self.fs * self.win.dot(&self.win)).sqrt(),
+        };
+        // The constant and the Nyquist frequency have no partner
+        let alone = q == 0 || 2 * q == self.mfft;
+        match (self.fft_mode, self.scaling) {
+            (FftMode::OneSided2X, ScalingMode::Psd) if !alone => scale * 2.0_f64.sqrt(),
+            (FftMode::OneSided2X, _) if !alone => scale * 2.0,
+            _ => scale,
         }
-
-        Ok(stft_matrix)
     }
 
     /// Perform the inverse Short-Time Fourier Transform
@@ -108,8 +95,8 @@ impl ShortTimeFft {
     /// # Arguments
     ///
     /// * `X` - STFT matrix
-    /// * `k0` - Start sample (optional)
-    /// * `k1` - End sample (optional)
+    /// * `k0` - Start sample (default: [`Self::k_min`], which is negative or 0, the start of the first slice)
+    /// * `k1` - End sample (default: the end of the last slice)
     ///
     /// # Returns
     ///
@@ -124,8 +111,7 @@ impl ShortTimeFft {
             return Err(SignalError::ValueError("STFT matrix is empty".to_string()));
         }
 
-        // Ensure the STFT is invertible
-        let dual_window = self.calc_dual_canonical_window()?;
+        let dual_window = self.synthesis_window()?;
 
         // Get dimensions
         let f_pts = x.shape()[0];
@@ -166,7 +152,6 @@ impl ShortTimeFft {
         // Initialize output signal
         let signal_len = (k_max - k0_val) as usize;
         let mut output = Array1::zeros(signal_len);
-        let mut weight = Array1::<f64>::zeros(signal_len);
 
         // Process each frame
         for (p_idx, p) in (p_min..(p_min + p_num as isize)).enumerate() {
@@ -175,22 +160,14 @@ impl ShortTimeFft {
             let frame = self.ifft(&frame_spectrum)?;
 
             // Add to output with dual window
-            let start = p * self.hop as isize - k0_val;
+            let start = p * self.hop as isize - self.m_num_mid as isize - k0_val;
 
             for i in 0..self.m_num {
                 let idx = start + i as isize;
                 if idx >= 0 && (idx as usize) < signal_len {
                     let idx_u = idx as usize;
-                    output[idx_u] += frame[i].re * dual_window[i];
-                    weight[idx_u] += dual_window[i] * dual_window[i];
+                    output[idx_u] += frame[self.place_in_frame(i)].re * dual_window[i];
                 }
-            }
-        }
-
-        // Normalize by weights
-        for i in 0..signal_len {
-            if weight[i] > 1e-12 {
-                output[i] /= weight[i];
             }
         }
 
@@ -217,7 +194,7 @@ impl ShortTimeFft {
 
     // Helper methods for FFT operations
 
-    /// Apply FFT to a frame
+    /// Column of the matrix that belongs to a frame
     pub(super) fn fft(&self, frame: &Array1<f64>) -> SignalResult<Array1<Complex64>> {
         let n = frame.len();
 
@@ -227,63 +204,32 @@ impl ShortTimeFft {
             .map_err(|e| SignalError::ComputationError(format!("FFT computation failed: {e}")))?;
         let fft_result = Array1::from(fft_vec);
 
-        // Handle different FFT modes
-        match self.fft_mode {
-            FftMode::OneSided | FftMode::OneSided2X => {
-                let mut onesided = Array1::<Complex64>::zeros(n / 2 + 1);
-                for i in 0..=n / 2 {
-                    onesided[i] = fft_result[i];
-                    if self.fft_mode == FftMode::OneSided2X && i > 0 && i < n / 2 {
-                        onesided[i] *= 2.0;
-                    }
+        Ok((0..self.f_pts())
+            .map(|i| match self.fft_mode {
+                FftMode::OneSided | FftMode::OneSided2X | FftMode::TwoSided => {
+                    fft_result[i] * self.factor(i)
                 }
-                Ok(onesided)
-            }
-            FftMode::TwoSided => Ok(fft_result),
-            FftMode::Centered => {
-                // Fftshift operation
-                let mut centered = Array1::<Complex64>::zeros(n);
-                let mid = n / 2;
-                for i in 0..n {
-                    let src_idx = (i + mid) % n;
-                    centered[i] = fft_result[src_idx];
-                }
-                Ok(centered)
-            }
-        }
+                FftMode::Centered => fft_result[(i + n.div_ceil(2)) % n] * self.factor(0),
+            })
+            .collect())
     }
 
-    /// Apply inverse FFT to a frame spectrum
+    /// Frame that belongs to a column of the matrix
     pub(super) fn ifft(&self, spectrum: &Array1<Complex64>) -> SignalResult<Array1<Complex64>> {
-        let f_pts = spectrum.len();
-        let n = match self.fft_mode {
-            FftMode::OneSided | FftMode::OneSided2X => (f_pts - 1) * 2,
-            _ => f_pts,
-        };
-
+        let n = self.mfft;
         let mut full_spectrum = Array1::<Complex64>::zeros(n);
-
-        match self.fft_mode {
-            FftMode::OneSided | FftMode::OneSided2X => {
-                // Reconstruct two-sided spectrum
-                for i in 0..f_pts {
-                    full_spectrum[i] = spectrum[i];
+        for (i, value) in spectrum.iter().enumerate() {
+            match self.fft_mode {
+                FftMode::OneSided | FftMode::OneSided2X => {
+                    let value = value / self.factor(i);
+                    if i > 0 && 2 * i < n {
+                        full_spectrum[n - i] = value.conj();
+                    }
+                    full_spectrum[i] = value;
                 }
-
-                // Mirror negative frequencies (except DC and Nyquist)
-                for i in 1..f_pts - 1 {
-                    full_spectrum[n - i] = spectrum[i].conj();
-                }
-            }
-            FftMode::TwoSided => {
-                full_spectrum = spectrum.clone();
-            }
-            FftMode::Centered => {
-                // Inverse fftshift
-                let mid = n / 2;
-                for i in 0..n {
-                    let dst_idx = (i + mid) % n;
-                    full_spectrum[dst_idx] = spectrum[i];
+                FftMode::TwoSided => full_spectrum[i] = value / self.factor(i),
+                FftMode::Centered => {
+                    full_spectrum[(i + n.div_ceil(2)) % n] = value / self.factor(0);
                 }
             }
         }

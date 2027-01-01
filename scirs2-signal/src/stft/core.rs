@@ -155,58 +155,57 @@ impl ShortTimeFft {
     }
 
     /// Create a ShortTimeFft instance where the window equals its dual
+    ///
+    /// The window in use is `win`, divided by the square root of the sum of its squares at samples that are `hop` apart.
     pub fn from_win_equals_dual(
         win: &[f64],
         hop: usize,
         fs: f64,
         config: Option<StftConfig>,
     ) -> SignalResult<Self> {
+        let sums = super::utils::shifted_sums(win, win, hop)?;
+        let win: Vec<f64> = (0..win.len())
+            .map(|i| win[i] / sums[i % hop].sqrt())
+            .collect();
         let mut config = config.unwrap_or_default();
-        config.dual_win = Some(win.to_vec());
-        Self::new(win, hop, fs, Some(config))
+        config.dual_win = Some(win.clone());
+        Self::new(&win, hop, fs, Some(config))
     }
 
-    /// Create a ShortTimeFft instance from a dual window
+    /// Create a ShortTimeFft instance from a dual window, whose own canonical dual is the window
     pub fn from_dual(
         dual_win: &[f64],
         hop: usize,
         fs: f64,
         config: Option<StftConfig>,
     ) -> SignalResult<Self> {
-        // Create analysis window (placeholder - in practice would compute optimal window)
-        let win = dual_win.to_vec();
+        let win = super::utils::calc_dual_window_internal(dual_win, hop)?.to_vec();
         let mut config = config.unwrap_or_default();
         config.dual_win = Some(dual_win.to_vec());
         Self::new(&win, hop, fs, Some(config))
     }
 
-    /// Check if the STFT setup is invertible
+    /// Check if the STFT setup is invertible, that is, if each sample has a weight in some frame
     pub fn invertible(&self) -> bool {
-        if self.dual_win.is_none() {
-            return false;
-        }
-
-        // Check if windowing satisfies COLA (Constant OverLap Add) condition
-        let overlap = self.m_num - self.hop;
-        overlap >= self.m_num / 2 // Simplified invertibility check
+        self.synthesis_window().is_ok()
     }
 
-    /// Calculate dual canonical window for inverse STFT
+    /// The dual window given at the construction, or the canonical dual window
     pub fn calc_dual_canonical_window(&self) -> SignalResult<Array1<f64>> {
-        if let Some(ref dual_win) = self.dual_win {
-            Ok(dual_win.clone())
-        } else {
-            // Calculate dual window using pseudo-inverse approach
-            let mut dual = Array1::zeros(self.m_num);
-            let sum_win_sq = self.win.mapv(|w| w * w).sum();
-
-            if sum_win_sq > 1e-12 {
-                for i in 0..self.m_num {
-                    dual[i] = self.win[i] / sum_win_sq;
-                }
-            }
-            Ok(dual)
+        match &self.dual_win {
+            Some(dual) => Ok(dual.clone()),
+            None => super::utils::calc_dual_window_internal(&self.win.to_vec(), self.hop),
         }
+    }
+
+    /// Dual window with the factors that are necessary if the given one is not exactly a dual
+    pub(super) fn synthesis_window(&self) -> SignalResult<Array1<f64>> {
+        let mut dual = self.calc_dual_canonical_window()?;
+        let sums = super::utils::shifted_sums(&self.win.to_vec(), &dual.to_vec(), self.hop)?;
+        for (i, value) in dual.iter_mut().enumerate() {
+            *value /= sums[i % self.hop];
+        }
+        Ok(dual)
     }
 
     /// Get time resolution
@@ -320,7 +319,7 @@ impl ShortTimeFft {
             }
             FftMode::TwoSided => {
                 for (i, f_i) in f.iter_mut().enumerate().take(self.mfft) {
-                    if i <= self.mfft / 2 {
+                    if 2 * i < self.mfft {
                         *f_i = i as f64 * self.fs / self.mfft as f64;
                     } else {
                         *f_i = (i as f64 - self.mfft as f64) * self.fs / self.mfft as f64;
@@ -329,7 +328,7 @@ impl ShortTimeFft {
             }
             FftMode::Centered => {
                 for (i, f_i) in f.iter_mut().enumerate().take(self.mfft) {
-                    *f_i = (i as f64 - self.mfft as f64 / 2.0) * self.fs / self.mfft as f64;
+                    *f_i = (i as f64 - (self.mfft / 2) as f64) * self.fs / self.mfft as f64;
                 }
             }
         }

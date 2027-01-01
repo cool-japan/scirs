@@ -116,22 +116,32 @@ pub fn create_cola_window(m: usize, hop: usize) -> SignalResult<Vec<f64>> {
     Ok(cola_win)
 }
 
-/// Internal function to calculate canonical dual window
-fn calc_dual_window_internal(win: &[f64], hop: usize) -> SignalResult<Array1<f64>> {
-    let m = win.len();
-    // The shifts go on over the ends and do not wrap around: samples with the same remainder meet
-    let mut sums = vec![0.0; hop];
-    for (i, w) in win.iter().enumerate() {
-        sums[i % hop] += w * w;
+/// Sums of the products of two windows over the samples that are multiples of `hop` apart; they meet in the overlap-add.
+/// A sum of 0 is an error.
+pub(super) fn shifted_sums(a: &[f64], b: &[f64], hop: usize) -> SignalResult<Vec<f64>> {
+    if hop == 0 {
+        return Err(SignalError::ValueError(
+            "Hop size must be greater than 0".to_string(),
+        ));
     }
-    let largest = sums.iter().copied().fold(0.0, f64::max);
-    if sums.iter().take(m).any(|sum| !(*sum > 1e-14 * largest)) {
+    let mut sums = vec![0.0; hop];
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        sums[i % hop] += a * b;
+    }
+    let largest = sums.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if sums.iter().any(|sum| !(sum.abs() > 1e-14 * largest)) {
         return Err(SignalError::ValueError(
             "The window has no dual for this hop: some samples have no weight in any frame"
                 .to_string(),
         ));
     }
-    Ok((0..m).map(|i| win[i] / sums[i % hop]).collect())
+    Ok(sums)
+}
+
+/// Internal function to calculate canonical dual window
+pub(super) fn calc_dual_window_internal(win: &[f64], hop: usize) -> SignalResult<Array1<f64>> {
+    let sums = shifted_sums(win, win, hop)?;
+    Ok((0..win.len()).map(|i| win[i] / sums[i % hop]).collect())
 }
 
 /// Check if a window satisfies the COLA (Constant OverLap Add) condition

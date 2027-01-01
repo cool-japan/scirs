@@ -16,7 +16,8 @@ pub struct StftConfig {
     pub dual_win: Option<Vec<f64>>,
     /// Scaling option
     pub scale_to: Option<String>,
-    /// Phase shift
+    /// Place of the zero phase, relative to the middle of the window; `None` (SciPy's default is 0): the phases refer to the
+    /// first sample of the window
     pub phase_shift: Option<isize>,
 }
 
@@ -30,7 +31,8 @@ pub enum FftMode {
     /// One-sided spectrum (positive frequencies only)
     #[default]
     OneSided,
-    /// One-sided spectrum with doubled amplitudes for energy conservation
+    /// One-sided spectrum with the part of the negative frequencies: everything but the constant and the Nyquist frequency is
+    /// multiplied by 2, with the scaling `Psd` by the square root of 2
     OneSided2X,
 }
 
@@ -57,9 +59,9 @@ pub enum ScalingMode {
     /// No scaling (raw FFT values)
     #[default]
     None,
-    /// Scale for magnitude spectrum
+    /// Scale for magnitude spectrum: divided by the absolute value of the window's sum
     Magnitude,
-    /// Scale for power spectral density
+    /// Scale for power spectral density: divided by the square root of `fs` times the window's sum of squares
     Psd,
 }
 

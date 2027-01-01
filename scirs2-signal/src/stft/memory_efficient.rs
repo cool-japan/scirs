@@ -6,7 +6,7 @@
 use super::core::ShortTimeFft;
 use super::types::*;
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::Array2;
+use scirs2_core::ndarray::{s, Array2};
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::{Float, NumCast};
 use std::fmt::Debug;
@@ -61,71 +61,46 @@ impl MemoryEfficientStft {
         samples_per_chunk.min(signal_length).max(window_length * 2)
     }
 
+    /// Ranges of slices, each with about the samples of one chunk
+    fn chunks(&self, length: usize) -> Vec<std::ops::Range<isize>> {
+        let window = self.stft.win.len();
+        let samples = self.calculate_chunk_size(length).saturating_sub(window);
+        let step = (samples / self.stft.hop).max(1);
+        let end = self.stft.p_max(length);
+        (self.stft.p_min()..end)
+            .step_by(step)
+            .map(|first| first..(first + step as isize).min(end))
+            .collect()
+    }
+
+    fn converted<T: Float + NumCast + Debug>(signal: &[T]) -> SignalResult<Vec<f64>> {
+        if signal.is_empty() {
+            return Err(SignalError::ValueError("Input signal is empty".to_string()));
+        }
+        let number = |x: &T| {
+            NumCast::from(*x)
+                .ok_or_else(|| SignalError::ValueError(format!("Could not convert {x:?} to f64")))
+        };
+        signal.iter().map(number).collect()
+    }
+
     /// Process STFT in chunks for memory efficiency
+    ///
+    /// The result is the one of [`ShortTimeFft::stft`].
     pub fn stft_chunked<T>(&self, signal: &[T]) -> SignalResult<Array2<Complex64>>
     where
         T: Float + NumCast + Debug + Send + Sync,
     {
-        let chunk_size = self.calculate_chunk_size(signal.len());
-        let window_length = self.stft.win.len();
-        let hop_size = self.stft.hop;
-
-        // Calculate overlap needed between chunks
-        let overlap = window_length.saturating_sub(hop_size);
-
-        // Estimate total output size
-        let total_frames = self.stft.p_max(signal.len()) - self.stft.p_min();
-        let mut result = Array2::zeros((self.stft.f_pts(), total_frames as usize));
-
-        let mut frame_offset = 0;
-        let mut sample_offset = 0;
-
-        while sample_offset < signal.len() {
-            // Calculate chunk boundaries
-            let chunk_start = sample_offset.saturating_sub(overlap);
-            let chunk_end = (sample_offset + chunk_size).min(signal.len());
-
-            if chunk_end <= chunk_start {
-                break;
-            }
-
-            // Extract chunk
-            let chunk = &signal[chunk_start..chunk_end];
-
-            // Process chunk
-            let chunk_stft = self.stft.stft(chunk)?;
-
-            // Calculate where to place results in output array
-            let frames_in_chunk = chunk_stft.shape()[1];
-            let skip_frames = if sample_offset == 0 {
-                0
-            } else {
-                overlap / hop_size
-            };
-
-            let copy_frames = frames_in_chunk.saturating_sub(skip_frames);
-            let end_frame = (frame_offset + copy_frames).min(result.shape()[1]);
-
-            if frame_offset < result.shape()[1] && copy_frames > 0 {
-                let copy_end = (skip_frames + copy_frames).min(chunk_stft.shape()[1]);
-
-                // Copy data to result array
-                for f in 0..self.stft.f_pts() {
-                    for t in skip_frames..copy_end {
-                        let result_t = frame_offset + t - skip_frames;
-                        if result_t < result.shape()[1] {
-                            result[[f, result_t]] = chunk_stft[[f, t]];
-                        }
-                    }
-                }
-
-                frame_offset = end_frame;
-            }
-
-            // Move to next chunk
-            sample_offset += chunk_size;
+        let x = Self::converted(signal)?;
+        let count = self.stft.p_num(x.len());
+        let mut result = Array2::zeros((self.stft.f_pts(), count));
+        let first = self.stft.p_min();
+        for slices in self.chunks(x.len()) {
+            let places = s![.., slices.start - first..slices.end - first];
+            result
+                .slice_mut(places)
+                .assign(&self.stft.frames(&x, slices)?);
         }
-
         Ok(result)
     }
 
@@ -134,63 +109,18 @@ impl MemoryEfficientStft {
     where
         T: Float + NumCast + Debug + Send + Sync,
     {
-        if self.config.magnitude_only {
-            // Process directly to magnitude
-            let chunk_size = self.calculate_chunk_size(signal.len());
-            let window_length = self.stft.win.len();
-            let hop_size = self.stft.hop;
-            let overlap = window_length.saturating_sub(hop_size);
-
-            let total_frames = self.stft.p_max(signal.len()) - self.stft.p_min();
-            let mut result = Array2::zeros((self.stft.f_pts(), total_frames as usize));
-
-            let mut frame_offset = 0;
-            let mut sample_offset = 0;
-
-            while sample_offset < signal.len() {
-                let chunk_start = sample_offset.saturating_sub(overlap);
-                let chunk_end = (sample_offset + chunk_size).min(signal.len());
-
-                if chunk_end <= chunk_start {
-                    break;
-                }
-
-                let chunk = &signal[chunk_start..chunk_end];
-                let chunk_spec = self.stft.spectrogram(chunk)?;
-
-                let frames_in_chunk = chunk_spec.shape()[1];
-                let skip_frames = if sample_offset == 0 {
-                    0
-                } else {
-                    overlap / hop_size
-                };
-                let copy_frames = frames_in_chunk.saturating_sub(skip_frames);
-                let end_frame = (frame_offset + copy_frames).min(result.shape()[1]);
-
-                if frame_offset < result.shape()[1] && copy_frames > 0 {
-                    let copy_end = (skip_frames + copy_frames).min(chunk_spec.shape()[1]);
-
-                    for f in 0..self.stft.f_pts() {
-                        for t in skip_frames..copy_end {
-                            let result_t = frame_offset + t - skip_frames;
-                            if result_t < result.shape()[1] {
-                                result[[f, result_t]] = chunk_spec[[f, t]];
-                            }
-                        }
-                    }
-
-                    frame_offset = end_frame;
-                }
-
-                sample_offset += chunk_size;
-            }
-
-            Ok(result)
-        } else {
-            // Use regular STFT then compute magnitude
-            let stft_result = self.stft_chunked(signal)?;
-            Ok(stft_result.mapv(|c| c.norm_sqr()))
+        let x = Self::converted(signal)?;
+        let count = self.stft.p_num(x.len());
+        let mut result = Array2::zeros((self.stft.f_pts(), count));
+        let first = self.stft.p_min();
+        for slices in self.chunks(x.len()) {
+            let places = s![.., slices.start - first..slices.end - first];
+            let part = self.stft.frames(&x, slices)?;
+            result
+                .slice_mut(places)
+                .assign(&part.mapv(|z| z.norm_sqr()));
         }
+        Ok(result)
     }
 
     /// Estimate memory usage for processing a signal of given length
@@ -256,70 +186,17 @@ impl MemoryEfficientStft {
         if !self.config.parallel {
             return self.stft_chunked(signal);
         }
-
-        // Determine number of chunks for parallel processing
-        let chunk_size = self.calculate_chunk_size(signal.len());
-        let window_length = self.stft.win.len();
-        let overlap = window_length.saturating_sub(self.stft.hop);
-
-        let num_chunks = (signal.len() + chunk_size - overlap - 1) / (chunk_size - overlap);
-        let actual_chunks = num_chunks.min(8); // Limit to reasonable number of threads
-
-        if actual_chunks <= 1 {
-            return self.stft_chunked(signal);
-        }
-
-        // Implement parallel processing using scirs2_core::parallel_ops
         use scirs2_core::parallel_ops::parallel_map;
 
-        // Calculate chunk boundaries
-        let mut chunk_infos: Vec<(usize, usize, usize)> = Vec::with_capacity(actual_chunks);
-        for i in 0..actual_chunks {
-            let start = i * (chunk_size - overlap);
-            let end = (start + chunk_size).min(signal.len());
-            if end > start {
-                let chunk_start = start.saturating_sub(overlap);
-                chunk_infos.push((chunk_start, end, i));
-            }
+        let x = Self::converted(signal)?;
+        let chunks = self.chunks(x.len());
+        let parts = parallel_map(&chunks, |slices| self.stft.frames(&x, slices.clone()));
+        let mut result = Array2::zeros((self.stft.f_pts(), self.stft.p_num(x.len())));
+        let first = self.stft.p_min();
+        for (slices, part) in chunks.iter().zip(parts) {
+            let places = s![.., slices.start - first..slices.end - first];
+            result.slice_mut(places).assign(&part?);
         }
-
-        // Process chunks in parallel
-        let chunk_results: Vec<SignalResult<Array2<Complex64>>> =
-            parallel_map(&chunk_infos, |chunk_info| {
-                let (start, end, _idx) = *chunk_info;
-                let chunk_data = &signal[start..end];
-                self.stft.stft(chunk_data)
-            });
-
-        // Combine results
-        let total_frames = self.stft.p_max(signal.len()) - self.stft.p_min();
-        let mut result = Array2::zeros((self.stft.f_pts(), total_frames as usize));
-
-        let mut frame_offset = 0;
-        for (i, chunk_result) in chunk_results.iter().enumerate() {
-            if let Ok(chunk_stft) = chunk_result {
-                let frames_in_chunk = chunk_stft.shape()[1];
-                let skip_frames = if i == 0 { 0 } else { overlap / self.stft.hop };
-                let copy_frames = frames_in_chunk.saturating_sub(skip_frames);
-                let end_frame = (frame_offset + copy_frames).min(result.shape()[1]);
-
-                if frame_offset < result.shape()[1] && copy_frames > 0 {
-                    let copy_end = (skip_frames + copy_frames).min(chunk_stft.shape()[1]);
-
-                    for f in 0..self.stft.f_pts() {
-                        for t in skip_frames..copy_end {
-                            let result_t = frame_offset + t - skip_frames;
-                            if result_t < result.shape()[1] {
-                                result[[f, result_t]] = chunk_stft[[f, t]];
-                            }
-                        }
-                    }
-
-                    frame_offset = end_frame;
-                }
-            }
-        }
-
         Ok(result)
     }
 
