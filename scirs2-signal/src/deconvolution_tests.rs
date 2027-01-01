@@ -260,11 +260,15 @@ fn images_are_found() {
     let blurred = convolve::convolve2d(&inner, &psf, "same").expect("convolution");
     let found = wiener_deconvolution_2d(&blurred, &psf, 1e-10, &plain(1)).expect("Wiener");
     let error = squares(&(&found - &inner));
-    assert!(error < 1e-5, "{error}");
+    // What the regularization alone leaves with transforms of 64 x 32 places (NumPy)
+    let expected = 2.71485e-6;
+    assert!((error / expected - 1.0).abs() < 1e-4, "{error}");
     inner *= 2.0;
     let color = scirs2_core::ndarray::stack![Axis(2), blurred, &blurred * 2.0];
     let found = wiener_deconvolution_color(&color, &psf, 1e-10, &plain(1)).expect("color");
-    assert!(squares(&(&found.index_axis(Axis(2), 1) - &inner)) < 4e-5);
+    // The filter is linear: twice the signal has four times the squared error
+    let error = squares(&(&found.index_axis(Axis(2), 1) - &inner));
+    assert!((error / (4.0 * expected) - 1.0).abs() < 1e-4, "{error}");
     let found = tv_deconvolution_2d(&y, &psf, 0.01, &DeconvolutionConfig::default()).expect("TV");
     let after = squares(&(&found - &image));
     assert!(after < 0.35 * before, "{after} {before}");
