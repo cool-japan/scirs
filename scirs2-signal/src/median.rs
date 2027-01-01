@@ -35,6 +35,7 @@ use scirs2_core::ndarray::s;
 
 use crate::error::{SignalError, SignalResult};
 use scirs2_core::ndarray::{Array1, Array2, Array3, Axis};
+use std::ops::RangeInclusive;
 
 #[allow(unused_imports)]
 /// Edge handling mode for median filtering
@@ -125,8 +126,7 @@ pub fn median_filter_1d(
 
     let n = signal.len();
 
-    // If signal is too short, return a copy
-    if n <= 1 || kernel_size > n {
+    if n == 0 {
         return Ok(signal.clone());
     }
 
@@ -137,7 +137,7 @@ pub fn median_filter_1d(
 
     // Apply either standard or adaptive median filtering
     if config.adaptive {
-        adaptive_median_filter_1d(signal, &paddedsignal, half_kernel, config)
+        Ok(adaptive_median_filter_1d(signal, half_kernel, config))
     } else if config.center_weighted {
         center_weighted_median_filter_1d(signal, &paddedsignal, half_kernel, config)
     } else {
@@ -233,80 +233,55 @@ fn center_weighted_median_filter_1d(
 }
 
 /// Applies adaptive median filtering to a 1D signal
-#[allow(dead_code)]
+///
+/// The window grows from the kernel size to `max_kernel_size` until its median is neither its smallest
+/// nor its largest value (Gonzalez and Woods, Digital Image Processing, "Adaptive median filter").
 fn adaptive_median_filter_1d(
     signal: &Array1<f64>,
-    paddedsignal: &Array1<f64>,
     initial_half_kernel: usize,
     config: &MedianConfig,
-) -> SignalResult<Array1<f64>> {
-    let n = signal.len();
-    let mut filtered = Array1::zeros(n);
+) -> Array1<f64> {
+    // The window can become larger than the initial kernel, so the signal is continued far enough
+    // for the largest one
+    let largest = initial_half_kernel.max(config.max_kernel_size / 2);
+    let padded = padsignal_1d(signal, largest, config.edge_mode);
+    Array1::from_shape_fn(signal.len(), |i| {
+        let center = i + largest;
+        adaptive_median(
+            padded[center],
+            initial_half_kernel..=largest,
+            |half, window| {
+                window.extend(padded.slice(s![center - half..=center + half]));
+            },
+        )
+    })
+}
 
-    // Maximum half _kernel size
-    let max_half_kernel = config.max_kernel_size / 2;
+/// Adaptive median of a sample; `fill` gives the values of the window with a half width
+fn adaptive_median(
+    value: f64,
+    half_widths: RangeInclusive<usize>,
+    fill: impl Fn(usize, &mut Vec<f64>),
+) -> f64 {
+    let mut window = Vec::new();
+    let mut median = value;
+    for half in half_widths {
+        window.clear();
+        fill(half, &mut window);
+        window.sort_by(f64::total_cmp);
+        let (min, max) = (window[0], window[window.len() - 1]);
+        median = window[window.len() / 2];
 
-    // Process each point in the signal
-    for i in 0..n {
-        // Start with the initial _kernel size
-        let mut half_kernel = initial_half_kernel;
-        let mut window_size = 2 * half_kernel + 1;
-
-        // Extract the current pixel value
-        let curr_val = paddedsignal[i + half_kernel];
-
-        // Adaptive window size adjustment
-        while half_kernel <= max_half_kernel {
-            // Extract window around current point
-            let window_start = i + (initial_half_kernel - half_kernel);
-            let window_end = window_start + window_size;
-
-            // Ensure window is within bounds
-            if window_end > paddedsignal.len() {
-                break;
-            }
-
-            // Extract and sort window values
-            let window: Vec<f64> = paddedsignal.slice(s![window_start..window_end]).to_vec();
-            let mut sorted_window = window.clone();
-            sorted_window.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-            // Calculate window statistics
-            let median = sorted_window[half_kernel];
-            let min_val = sorted_window[0];
-            let max_val = sorted_window[sorted_window.len() - 1];
-
-            // Level A: Test if median is impulse
-            let level_a = min_val < median && median < max_val;
-
-            if level_a {
-                // Level B: Test if current pixel is impulse
-                let level_b = min_val < curr_val && curr_val < max_val;
-
-                if level_b {
-                    // Not an impulse, keep original value
-                    filtered[i] = curr_val;
-                } else {
-                    // Impulse detected, use median
-                    filtered[i] = median;
-                }
-
-                // Exit the window size adjustment loop
-                break;
+        // The median is not an impulse: keep the sample, unless it is an impulse itself
+        if min < median && median < max {
+            return if min < value && value < max {
+                value
             } else {
-                // Median might be impulse, increase window size
-                half_kernel += 1;
-                window_size = 2 * half_kernel + 1;
-
-                // If we've reached the maximum window size, use the median
-                if half_kernel > max_half_kernel {
-                    filtered[i] = median;
-                }
-            }
+                median
+            };
         }
     }
-
-    Ok(filtered)
+    median
 }
 
 /// Applies median filtering to a 2D image.
@@ -348,8 +323,7 @@ pub fn median_filter_2d(
 
     let (height, width) = image.dim();
 
-    // If image is too small, return a copy
-    if height <= 1 || width <= 1 || kernel_size > height || kernel_size > width {
+    if image.is_empty() {
         return Ok(image.clone());
     }
 
@@ -360,7 +334,7 @@ pub fn median_filter_2d(
 
     // Apply either standard or adaptive median filtering
     if config.adaptive {
-        adaptive_median_filter_2d(image, &paddedimage, half_kernel, config)
+        Ok(adaptive_median_filter_2d(image, half_kernel, config))
     } else if config.center_weighted {
         center_weighted_median_filter_2d(image, &paddedimage, half_kernel, config)
     } else {
@@ -476,94 +450,26 @@ fn center_weighted_median_filter_2d(
     Ok(filtered)
 }
 
-/// Applies adaptive median filtering to a 2D image
-#[allow(dead_code)]
+/// Applies adaptive median filtering to a 2D image, see [`adaptive_median_filter_1d`]
 fn adaptive_median_filter_2d(
     image: &Array2<f64>,
-    paddedimage: &Array2<f64>,
     initial_half_kernel: usize,
     config: &MedianConfig,
-) -> SignalResult<Array2<f64>> {
-    let (height, width) = image.dim();
-    let mut filtered = Array2::zeros((height, width));
-
-    // Maximum half _kernel size
-    let max_half_kernel = config.max_kernel_size / 2;
-
-    // Process each pixel in the image
-    for i in 0..height {
-        for j in 0..width {
-            // Start with the initial _kernel size
-            let mut half_kernel = initial_half_kernel;
-
-            // Get current pixel value
-            let curr_val = paddedimage[[i + half_kernel, j + half_kernel]];
-
-            // Adaptive window size adjustment
-            while half_kernel <= max_half_kernel {
-                let kernel_size = 2 * half_kernel + 1;
-
-                // Calculate offset from initial to current window
-                let offset = half_kernel - initial_half_kernel;
-
-                // Extract window around current pixel
-                let window_i_start = i + offset;
-                let window_i_end = window_i_start + kernel_size;
-                let window_j_start = j + offset;
-                let window_j_end = window_j_start + kernel_size;
-
-                // Ensure window is within bounds
-                if window_i_end > paddedimage.dim().0 || window_j_end > paddedimage.dim().1 {
-                    break;
-                }
-
-                // Extract window
-                let window = paddedimage.slice(s![
-                    window_i_start..window_i_end,
-                    window_j_start..window_j_end
-                ]);
-
-                // Flatten and sort window values
-                let mut flat_window: Vec<f64> = window.iter().copied().collect();
-                flat_window.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-                // Calculate window statistics
-                let min_val = flat_window[0];
-                let max_val = flat_window[flat_window.len() - 1];
-                let median_idx = flat_window.len() / 2;
-                let median = flat_window[median_idx];
-
-                // Level A: Test if median is impulse
-                let level_a = min_val < median && median < max_val;
-
-                if level_a {
-                    // Level B: Test if current pixel is impulse
-                    let level_b = min_val < curr_val && curr_val < max_val;
-
-                    if level_b {
-                        // Not an impulse, keep original value
-                        filtered[[i, j]] = curr_val;
-                    } else {
-                        // Impulse detected, use median
-                        filtered[[i, j]] = median;
-                    }
-
-                    // Exit the window size adjustment loop
-                    break;
-                } else {
-                    // Median might be impulse, increase window size
-                    half_kernel += 1;
-
-                    // If we've reached the maximum window size, use the median
-                    if half_kernel > max_half_kernel {
-                        filtered[[i, j]] = median;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(filtered)
+) -> Array2<f64> {
+    let largest = initial_half_kernel.max(config.max_kernel_size / 2);
+    let padded = padimage_2d(image, largest, config.edge_mode);
+    Array2::from_shape_fn(image.dim(), |(i, j)| {
+        let (row, column) = (i + largest, j + largest);
+        adaptive_median(
+            padded[[row, column]],
+            initial_half_kernel..=largest,
+            |half, window| {
+                window.extend(
+                    padded.slice(s![row - half..=row + half, column - half..=column + half]),
+                );
+            },
+        )
+    })
 }
 
 /// Applies median filtering to a color image.
@@ -642,8 +548,7 @@ fn vector_median_filter(
 
     let (height, width, channels) = image.dim();
 
-    // If image is too small, return a copy
-    if height <= 1 || width <= 1 || kernel_size > height || kernel_size > width {
+    if image.is_empty() {
         return Ok(image.clone());
     }
 
@@ -797,8 +702,7 @@ pub fn rank_filter_1d(
 
     let n = signal.len();
 
-    // If signal is too short, return a copy
-    if n <= 1 || kernel_size > n {
+    if n == 0 {
         return Ok(signal.clone());
     }
 
@@ -864,8 +768,7 @@ pub fn hybrid_median_filter_2d(
 
     let (height, width) = image.dim();
 
-    // If image is too small, return a copy
-    if height <= 1 || width <= 1 || kernel_size > height || kernel_size > width {
+    if image.is_empty() {
         return Ok(image.clone());
     }
 
@@ -948,203 +851,50 @@ pub fn hybrid_median_filter_2d(
     Ok(filtered)
 }
 
+/// Index of the sample that continues an axis of length `n` at position `i`; `None` is the constant
+fn edge_index(i: isize, n: usize, edge_mode: EdgeMode) -> Option<usize> {
+    let n = n as isize;
+    let index = match edge_mode {
+        EdgeMode::Reflect => {
+            let i = i.rem_euclid(2 * n);
+            i.min(2 * n - 1 - i)
+        }
+        EdgeMode::Nearest => i.clamp(0, n - 1),
+        EdgeMode::Constant(_) if i < 0 || i >= n => return None,
+        EdgeMode::Constant(_) => i,
+        EdgeMode::Wrap => i.rem_euclid(n),
+    };
+    Some(index as usize)
+}
+
+/// Value beyond the edges for [`EdgeMode::Constant`]
+fn edge_value(edge_mode: EdgeMode) -> f64 {
+    match edge_mode {
+        EdgeMode::Constant(value) => value,
+        _ => 0.0,
+    }
+}
+
 /// Helper function to pad a 1D signal for edge handling
-#[allow(dead_code)]
 fn padsignal_1d(signal: &Array1<f64>, pad_size: usize, edgemode: EdgeMode) -> Array1<f64> {
     let n = signal.len();
-    let mut padded = Array1::zeros(n + 2 * pad_size);
-
-    // Copy original signal
-    for i in 0..n {
-        padded[i + pad_size] = signal[i];
-    }
-
-    // Apply padding based on edge _mode
-    match edgemode {
-        EdgeMode::Reflect => {
-            // Reflect the signal at boundaries
-            for i in 0..pad_size {
-                // Left boundary: reflect
-                padded[pad_size - 1 - i] = signal[i.min(n - 1)];
-
-                // Right boundary: reflect
-                padded[n + pad_size + i] = signal[n - 1 - i.min(n - 1)];
-            }
-        }
-        EdgeMode::Nearest => {
-            // Pad with the nearest valid value
-            let first_val = signal[0];
-            let last_val = signal[n - 1];
-
-            for i in 0..pad_size {
-                padded[i] = first_val;
-                padded[n + pad_size + i] = last_val;
-            }
-        }
-        EdgeMode::Constant(value) => {
-            // Pad with a constant value
-            for i in 0..pad_size {
-                padded[i] = value;
-                padded[n + pad_size + i] = value;
-            }
-        }
-        EdgeMode::Wrap => {
-            // Wrap around (circular padding)
-            for i in 0..pad_size {
-                padded[i] = signal[(n - pad_size + i) % n];
-                padded[n + pad_size + i] = signal[i % n];
-            }
-        }
-    }
-
-    padded
+    Array1::from_shape_fn(n + 2 * pad_size, |i| {
+        edge_index(i as isize - pad_size as isize, n, edgemode)
+            .map_or(edge_value(edgemode), |i| signal[i])
+    })
 }
 
 /// Helper function to pad a 2D image for edge handling
-#[allow(dead_code)]
 fn padimage_2d(image: &Array2<f64>, pad_size: usize, edgemode: EdgeMode) -> Array2<f64> {
     let (height, width) = image.dim();
-    let mut padded = Array2::zeros((height + 2 * pad_size, width + 2 * pad_size));
-
-    // Copy original image
-    for i in 0..height {
-        for j in 0..width {
-            padded[[i + pad_size, j + pad_size]] = image[[i, j]];
-        }
-    }
-
-    // Apply padding based on edge _mode
-    match edgemode {
-        EdgeMode::Reflect => {
-            // Reflect the image at boundaries
-
-            // Top and bottom edges
-            for i in 0..pad_size {
-                for j in 0..width {
-                    // Top edge
-                    padded[[pad_size - 1 - i, j + pad_size]] = image[[i.min(height - 1), j]];
-
-                    // Bottom edge
-                    padded[[height + pad_size + i, j + pad_size]] =
-                        image[[height - 1 - i.min(height - 1), j]];
-                }
-            }
-
-            // Left and right edges
-            for i in 0..height + 2 * pad_size {
-                for j in 0..pad_size {
-                    // Map to valid row in the padded image
-                    let src_i = if i < pad_size {
-                        2 * pad_size - i - 1
-                    } else if i >= height + pad_size {
-                        2 * (height + pad_size) - i - 1
-                    } else {
-                        i
-                    };
-
-                    // Left edge
-                    padded[[i, pad_size - 1 - j]] = padded[[src_i, pad_size + j.min(width - 1)]];
-
-                    // Right edge
-                    padded[[i, width + pad_size + j]] =
-                        padded[[src_i, width + pad_size - 1 - j.min(width - 1)]];
-                }
-            }
-        }
-        EdgeMode::Nearest => {
-            // Pad with the nearest valid value
-
-            // Top and bottom edges
-            for i in 0..pad_size {
-                for j in 0..width {
-                    // Top edge
-                    padded[[i, j + pad_size]] = image[[0, j]];
-
-                    // Bottom edge
-                    padded[[height + pad_size + i, j + pad_size]] = image[[height - 1, j]];
-                }
-            }
-
-            // Left and right edges
-            for i in 0..height + 2 * pad_size {
-                for j in 0..pad_size {
-                    // Get the nearest valid column
-                    let col_left = 0;
-                    let col_right = width - 1;
-
-                    // Map to valid row
-                    let row = if i < pad_size {
-                        0
-                    } else if i >= height + pad_size {
-                        height - 1
-                    } else {
-                        i - pad_size
-                    };
-
-                    // Left edge
-                    padded[[i, j]] = image[[row, col_left]];
-
-                    // Right edge
-                    padded[[i, width + pad_size + j]] = image[[row, col_right]];
-                }
-            }
-        }
-        EdgeMode::Constant(value) => {
-            // Pad with a constant value
-
-            // Top and bottom edges
-            for i in 0..pad_size {
-                for j in 0..width + 2 * pad_size {
-                    padded[[i, j]] = value;
-                    padded[[height + pad_size + i, j]] = value;
-                }
-            }
-
-            // Left and right edges
-            for i in pad_size..height + pad_size {
-                for j in 0..pad_size {
-                    padded[[i, j]] = value;
-                    padded[[i, width + pad_size + j]] = value;
-                }
-            }
-        }
-        EdgeMode::Wrap => {
-            // Wrap around (circular padding)
-
-            // Top and bottom edges
-            for i in 0..pad_size {
-                for j in 0..width {
-                    // Top edge
-                    padded[[i, j + pad_size]] = image[[(height - pad_size + i) % height, j]];
-
-                    // Bottom edge
-                    padded[[height + pad_size + i, j + pad_size]] = image[[i % height, j]];
-                }
-            }
-
-            // Left and right edges
-            for i in 0..height + 2 * pad_size {
-                for j in 0..pad_size {
-                    // Map to valid row in the padded image
-                    let src_i = if i < pad_size {
-                        (height - pad_size + i) % height + pad_size
-                    } else if i >= height + pad_size {
-                        (i - pad_size) % height + pad_size
-                    } else {
-                        i
-                    };
-
-                    // Left edge
-                    padded[[i, j]] = padded[[src_i, width + j]];
-
-                    // Right edge
-                    padded[[i, width + pad_size + j]] = padded[[src_i, pad_size + j]];
-                }
-            }
-        }
-    }
-
-    padded
+    let at = |i: usize, n: usize| edge_index(i as isize - pad_size as isize, n, edgemode);
+    Array2::from_shape_fn(
+        (height + 2 * pad_size, width + 2 * pad_size),
+        |(i, j)| match (at(i, height), at(j, width)) {
+            (Some(row), Some(column)) => image[[row, column]],
+            _ => edge_value(edgemode),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
