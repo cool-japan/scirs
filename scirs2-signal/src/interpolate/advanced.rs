@@ -106,43 +106,17 @@ pub fn gaussian_process_interpolate(
         }
     }
 
-    // Compute self-covariance matrix for test points
-    let mut k_star_star = Array2::zeros((n_missing, n_missing));
+    // The process is the one around the mean of the samples
+    let mean = valid_values.iter().sum::<f64>() / n_valid as f64;
+    let y = Array1::from_vec(valid_values) - mean;
+    let alpha = solve(&k_xx.view(), &y.view(), None).map_err(|_| {
+        SignalError::ComputationError(
+            "Failed to solve the system of the Gaussian process".to_string(),
+        )
+    })?;
 
-    for i in 0..n_missing {
-        for j in 0..n_missing {
-            k_star_star[[i, j]] = kernel(missing_indices[i] as f64, missing_indices[j] as f64);
-
-            // Add noise variance to diagonal
-            if i == j {
-                k_star_star[[i, j]] += noise_level;
-            }
-        }
-    }
-
-    // Compute the Cholesky decomposition of K_xx
-    let l = match cholesky(&k_xx.view(), None) {
-        Ok(l) => l,
-        Err(_) => {
-            return Err(SignalError::ComputationError(
-                "Failed to compute Cholesky decomposition of covariance matrix".to_string(),
-            ));
-        }
-    };
-
-    // Solve for alpha = K_xx^(-1) * y
-    let y = Array1::from_vec(valid_values);
-    let alpha = match solve_triangular(&l.view(), &y.view(), true, false) {
-        Ok(a) => a,
-        Err(_) => {
-            return Err(SignalError::ComputationError(
-                "Failed to solve triangular system in Gaussian process".to_string(),
-            ));
-        }
-    };
-
-    // Predict mean for missing points: mu = K_*x * K_xx^(-1) * y
-    let mu = k_star_x.dot(&alpha);
+    // Predict mean for missing points: mu = mean + K_*x * K_xx^(-1) * (y - mean)
+    let mu = k_star_x.dot(&alpha) + mean;
 
     // Create result by copying input and filling missing values
     let mut result = signal.clone();
@@ -449,6 +423,12 @@ pub fn minimum_energy_interpolate(
         return Err(SignalError::ValueError(
             "All values are missing in the input signal".to_string(),
         ));
+    }
+
+    if n < 3 {
+        // No second derivative: the known value continues
+        let value = valid_values[0];
+        return Ok(signal.mapv(|x| if x.is_nan() { value } else { x }));
     }
 
     // Create finite difference matrix for second derivative

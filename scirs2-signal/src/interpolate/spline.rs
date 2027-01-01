@@ -84,12 +84,10 @@ pub fn cubic_spline_interpolate(
     let mut rhs = Array1::zeros(n_valid);
 
     // First and last points have second derivative = 0 (natural spline)
-    matrix[[0, 0]] = 2.0;
-    matrix[[0, 1]] = 1.0;
+    matrix[[0, 0]] = 1.0;
     rhs[0] = 0.0;
 
-    matrix[[n_valid - 1, n_valid - 2]] = 1.0;
-    matrix[[n_valid - 1, n_valid - 1]] = 2.0;
+    matrix[[n_valid - 1, n_valid - 1]] = 1.0;
     rhs[n_valid - 1] = 0.0;
 
     // Interior points satisfy continuity of first and second derivatives
@@ -101,12 +99,7 @@ pub fn cubic_spline_interpolate(
         matrix[[i, i]] = 2.0 * (h_i + h_i1);
         matrix[[i, i + 1]] = h_i1;
 
-        rhs[i] = 3.0 * ((y[i + 1] - y[i]) / h_i1 - (y[i] - y[i - 1]) / h_i);
-    }
-
-    // Add regularization for stability
-    for i in 0..n_valid {
-        matrix[[i, i]] += config.regularization;
+        rhs[i] = 6.0 * ((y[i + 1] - y[i]) / h_i1 - (y[i] - y[i - 1]) / h_i);
     }
 
     // Solve the system to get second derivatives at each point
@@ -165,11 +158,9 @@ pub fn cubic_spline_interpolate(
             let t_norm = (t - x1) / h;
 
             // Cubic spline formula
-            let a = (1.0 - t_norm) * y1
-                + t_norm * y2
-                + t_norm
-                    * (1.0 - t_norm)
-                    * ((1.0 - t_norm) * h * h * d1 / 6.0 + t_norm * h * h * d2 / 6.0);
+            let bend = (2.0 - t_norm) * d1 + (1.0 + t_norm) * d2;
+            let a =
+                (1.0 - t_norm) * y1 + t_norm * y2 - t_norm * (1.0 - t_norm) * h * h * bend / 6.0;
 
             result[i] = a;
         }
@@ -284,15 +275,31 @@ pub fn cubic_hermite_interpolate(
         }
     }
 
-    // End points
-    let h1 = x[1] - x[0];
-    let h2 = x[n_valid - 1] - x[n_valid - 2];
-    let delta1 = (y[1] - y[0]) / h1;
-    let delta2 = (y[n_valid - 1] - y[n_valid - 2]) / h2;
-
-    // Secant slope for end points
-    slopes[0] = delta1;
-    slopes[n_valid - 1] = delta2;
+    // End points: derivative of the parabola through three points, limited such that the curve stays monotone
+    // (Fritsch and Butland, SIAM J. Sci. Stat. Comput. 5, 300, 1984)
+    let end = |h0: f64, h1: f64, near: f64, next: f64| {
+        let slope = ((2.0 * h0 + h1) * near - h0 * next) / (h0 + h1);
+        if slope * near <= 0.0 {
+            0.0
+        } else if near * next <= 0.0 && slope.abs() > 3.0 * near.abs() {
+            3.0 * near
+        } else {
+            slope
+        }
+    };
+    let secant = |i: usize| (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+    let last = n_valid - 1;
+    if n_valid == 2 {
+        slopes.fill(secant(0));
+    } else {
+        slopes[0] = end(x[1] - x[0], x[2] - x[1], secant(0), secant(1));
+        slopes[last] = end(
+            x[last] - x[last - 1],
+            x[last - 1] - x[last - 2],
+            secant(last - 1),
+            secant(last - 2),
+        );
+    }
 
     // Now we can evaluate the PCHIP at each point in the original signal
     let mut result = signal.clone();
@@ -492,4 +499,49 @@ mod tests {
             assert!(result[i] >= result[i - 1]);
         }
     }
+
+    /// SciPy: `CubicSpline(bc_type="natural")` and `PchipInterpolator`
+    #[test]
+    fn reference_values() {
+        let nan = f64::NAN;
+        let signal = vec![
+            nan, 1.0, nan, 3.0, 2.0, nan, nan, 5.0, nan, 4.0, 4.5, nan, 9.0, nan,
+        ];
+        let signal = Array1::from(signal);
+        let config = InterpolationConfig {
+            extrapolate: true,
+            ..Default::default()
+        };
+        let places = [0, 2, 5, 6, 8, 11, 13];
+        let spline = cubic_spline_interpolate(&signal, &config).expect("spline");
+        let hermite = cubic_hermite_interpolate(&signal, &config).expect("pchip");
+        for (found, expected) in [(spline, SPLINE), (hermite, PCHIP)] {
+            for (place, expected) in places.into_iter().zip(expected) {
+                assert!(
+                    (found[place] - expected).abs() < 1e-12,
+                    "{place} {}",
+                    found[place]
+                );
+            }
+        }
+    }
+
+    const SPLINE: [f64; 7] = [
+        -0.6053826682549138,
+        2.6053826682549133,
+        2.455926146515783,
+        3.9522036926742103,
+        4.636130136986301,
+        6.370533055390113,
+        11.629466944609888,
+    ];
+    const PCHIP: [f64; 7] = [
+        -2.2500000000000004,
+        2.5833333333333335,
+        2.7777777777777777,
+        4.222222222222222,
+        4.5,
+        6.086871069182389,
+        12.76061320754717,
+    ];
 }

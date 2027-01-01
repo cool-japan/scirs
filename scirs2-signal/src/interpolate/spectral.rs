@@ -5,18 +5,19 @@
 // and comprehensive resampling utilities.
 
 use crate::error::{SignalError, SignalResult};
-use scirs2_core::ndarray::Array1;
+use scirs2_core::ndarray::{Array1, Array2};
 use scirs2_core::numeric::Complex64;
 use std::f64::consts::PI;
 
 use super::basic::linear_interpolate;
-use super::core::{find_nearest_valid_index, InterpolationConfig, InterpolationMethod};
+use super::core::{InterpolationConfig, InterpolationMethod};
 
 /// Applies sinc interpolation to fill missing values in a bandlimited signal
 ///
-/// Sinc interpolation is optimal for bandlimited signals and provides perfect
-/// reconstruction when the Nyquist criterion is satisfied. This method uses
-/// a windowed sinc function to reduce ringing artifacts.
+/// Sinc interpolation is optimal for bandlimited signals. The gaps are filled with the signal of least energy that
+/// has the known values and no frequency above the cutoff. For the cutoff 0.5 each value would do; therefore the
+/// band is not larger than the part of it in which the signal has 99.9 % of its energy, with a
+/// margin of one quarter.
 ///
 /// # Arguments
 ///
@@ -73,61 +74,63 @@ pub fn sinc_interpolate(signal: &Array1<f64>, cutoff_freq: f64) -> SignalResult<
         ));
     }
 
-    // Create result by copying input
-    let mut result = signal.clone();
-
-    // For each missing point, compute sinc interpolation
-    for &missing_idx in &missing_indices {
-        let mut sum = 0.0;
-        let mut weight_sum = 0.0;
-
-        for (&valid_idx, &valid_value) in valid_indices.iter().zip(valid_values.iter()) {
-            // Sinc function: sin(pi*x)/(pi*x)
-            let distance = missing_idx as f64 - valid_idx as f64;
-
-            // Avoid division by zero
-            let sinc = if distance.abs() < 1e-10 {
-                1.0
-            } else {
-                let x = 2.0 * PI * cutoff_freq * distance;
-                x.sin() / x
-            };
-
-            // Apply window to reduce ringing (Lanczos window)
-            let window = if distance.abs() < n as f64 {
-                let x = PI * distance / n as f64;
-                if x.abs() < 1e-10 {
-                    1.0
-                } else {
-                    x.sin() / x
-                }
-            } else {
-                0.0
-            };
-
-            let weight = sinc * window;
-            sum += valid_value * weight;
-            weight_sum += weight;
-        }
-
-        // Normalize if total weight is non-zero
-        if weight_sum.abs() > 1e-10 {
-            result[missing_idx] = sum / weight_sum;
+    // Signal of least energy in the band that has the known values (Yen, IRE Trans. Circuit Theory 3, 251, 1956): a
+    // combination of sinc functions at the known places. The small diagonal limits the effect of noise.
+    let band = occupied_band(signal, cutoff_freq)?;
+    let kernel = |a: usize, b: usize| {
+        let x = 2.0 * PI * band * (a as f64 - b as f64);
+        if a == b {
+            1.0
         } else {
-            // Fallback to linear interpolation
-            let nearest_valid_idx = find_nearest_valid_index(missing_idx, &valid_indices);
-            result[missing_idx] = valid_values[nearest_valid_idx];
+            x.sin() / x
         }
+    };
+    let count = valid_indices.len();
+    let mut matrix = Array2::from_shape_fn((count, count), |(i, j)| {
+        kernel(valid_indices[i], valid_indices[j])
+    });
+    matrix.diag_mut().mapv_inplace(|x| x + 1e-8);
+    let mean = valid_values.iter().sum::<f64>() / count as f64;
+    let values = Array1::from(valid_values) - mean;
+    let weights = scirs2_linalg::solve(&matrix.view(), &values.view(), None)
+        .map_err(|e| SignalError::ComputationError(e.to_string()))?;
+    let mut result = signal.clone();
+    for &place in &missing_indices {
+        let terms = valid_indices.iter().zip(&weights);
+        result[place] = mean + terms.map(|(&k, w)| w * kernel(place, k)).sum::<f64>();
     }
-
     Ok(result)
+}
+
+/// Frequency (relative to the sample rate) below which the signal lies, at most `cutoff`
+fn occupied_band(signal: &Array1<f64>, cutoff: f64) -> SignalResult<f64> {
+    let n = signal.len();
+    let filled = linear_interpolate(signal)?;
+    let mean = filled.sum() / n as f64;
+    // The window avoids the effect of different values at the ends
+    let windowed: Vec<f64> = filled
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (x - mean) * (PI * (i as f64 + 0.5) / n as f64).sin().powi(2))
+        .collect();
+    let spectrum = scirs2_fft::fft(&windowed, Some(n))?;
+    let powers: Vec<f64> = spectrum[..n / 2 + 1].iter().map(|z| z.norm_sqr()).collect();
+    let total: f64 = powers.iter().sum();
+    let mut sum = 0.0;
+    let last = powers.iter().position(|power| {
+        sum += power;
+        sum >= 0.999 * total
+    });
+    let band = (1.25 * last.unwrap_or(0) as f64 + 1.0) / n as f64;
+    Ok(band.min(cutoff))
 }
 
 /// Applies spectral (FFT-based) interpolation to fill missing values in a signal
 ///
-/// Spectral interpolation uses the frequency domain to estimate missing values
-/// by iteratively refining the signal in both time and frequency domains.
-/// This method is particularly effective for periodic or quasi-periodic signals.
+/// The missing values are those for which the discrete Fourier transform has the least energy outside a band. This is the
+/// limit of the iteration of Papoulis and Gerchberg (IEEE Trans. Circuits Syst. 22, 735, 1975), computed with
+/// conjugate gradients. The signal is taken as periodic. With `frequency_constraint` the band
+/// reaches to `cutoff_frequency`, otherwise to the estimate described at [`sinc_interpolate`].
 ///
 /// # Arguments
 ///
@@ -161,86 +164,56 @@ pub fn spectral_interpolate(
         return Ok(signal.clone());
     }
 
-    // Find indices of missing and non-missing points
-    let mut mask = Array1::zeros(n);
-    let mut valid_signal = signal.clone();
-
-    for i in 0..n {
-        if signal[i].is_nan() {
-            mask[i] = 1.0; // 1 indicates missing
-            valid_signal[i] = 0.0; // Initialize with zeros
-        }
-    }
-
-    // If all values are missing, return error
-    if mask.sum() == n as f64 {
+    if signal.iter().all(|x| x.is_nan()) {
         return Err(SignalError::ValueError(
             "All values are missing in the input signal".to_string(),
         ));
     }
-
-    // Make a copy of the initial valid signal
-    let mut result = valid_signal.clone();
-    let mut prev_result = valid_signal.clone();
-
-    // Create FFT planner
-    // FFT plans removed - using scirs2_fft functions
-
-    // Convert to complex for FFT
-    let mut complex_signal = vec![Complex64::new(0.0, 0.0); n];
-
-    // Iterative spectral interpolation
-    for _ in 0..config.max_iterations {
-        // Copy current estimate to complex array
-        for (i, &val) in result.iter().enumerate().take(n) {
-            complex_signal[i] = Complex64::new(val, 0.0);
-        }
-
-        // Forward FFT
-        let fft_result = scirs2_fft::fft(&complex_signal, Some(complex_signal.len()))
-            .map_err(|e| SignalError::ComputationError(format!("FFT failed: {}", e)))?;
-        for (i, c) in fft_result.iter().enumerate() {
-            complex_signal[i] = *c;
-        }
-
-        // Apply frequency constraint if requested
-        if config.frequency_constraint {
-            let cutoff = (n as f64 * config.cutoff_frequency) as usize;
-
-            // Zero out high frequencies
-            for value in complex_signal.iter_mut().skip(cutoff).take(n - 2 * cutoff) {
+    let band = if config.frequency_constraint {
+        config.cutoff_frequency
+    } else {
+        occupied_band(signal, 0.5)?
+    };
+    let missing: Vec<bool> = signal.iter().map(|x| x.is_nan()).collect();
+    // Part outside the band, at the missing places
+    let outside = |x: &[f64]| -> SignalResult<Vec<f64>> {
+        let mut spectrum = scirs2_fft::fft(x, Some(n))?;
+        for (k, value) in spectrum.iter_mut().enumerate() {
+            if k.min(n - k) as f64 <= band * n as f64 {
                 *value = Complex64::new(0.0, 0.0);
             }
         }
-
-        // Inverse FFT (scirs2_fft::ifft already applies 1/N normalization)
-        let ifft_result = scirs2_fft::ifft(&complex_signal, Some(complex_signal.len()))
-            .map_err(|e| SignalError::ComputationError(format!("IFFT failed: {}", e)))?;
-        for (i, c) in ifft_result.iter().enumerate() {
-            complex_signal[i] = *c;
-        }
-
-        // Copy current estimate and update
-        prev_result.assign(&result);
-
-        // Update: known samples remain the same, missing samples get values from FFT
-        for i in 0..n {
-            if mask[i] > 0.5 {
-                // Missing data point
-                result[i] = complex_signal[i].re;
-            }
-        }
-
-        // Check for convergence
-        let diff = (&result - &prev_result).mapv(|x| x.powi(2)).sum().sqrt();
-        let norm = result.mapv(|x| x.powi(2)).sum().sqrt();
-
-        if diff / norm < config.convergence_threshold {
+        let part = scirs2_fft::ifft(&spectrum, Some(n))?;
+        let values = part.iter().zip(&missing);
+        Ok(values.map(|(z, &m)| if m { z.re } else { 0.0 }).collect())
+    };
+    let square = |x: &[f64]| x.iter().map(|x| x * x).sum::<f64>();
+    let mut result = linear_interpolate(signal)?.to_vec();
+    let mut residual: Vec<f64> = outside(&result)?.iter().map(|x| -x).collect();
+    let mut direction = residual.clone();
+    let mut size = square(&residual);
+    for _ in 0..config.max_iterations {
+        let image = outside(&direction)?;
+        let curvature: f64 = image.iter().zip(&direction).map(|(a, b)| a * b).sum();
+        if size == 0.0 || curvature <= 0.0 {
             break;
         }
+        let step = size / curvature;
+        for i in 0..n {
+            result[i] += step * direction[i];
+            residual[i] -= step * image[i];
+        }
+        let change = step * square(&direction).sqrt();
+        if change <= config.convergence_threshold * square(&result).sqrt() {
+            break;
+        }
+        let next = square(&residual);
+        for (d, r) in direction.iter_mut().zip(&residual) {
+            *d = r + next / size * *d;
+        }
+        size = next;
     }
-
-    Ok(result)
+    Ok(Array1::from(result))
 }
 
 /// Automatically selects the best interpolation method for a given signal

@@ -494,4 +494,90 @@ mod tests {
         assert_eq!(result[[1, 1]], 5.0);
         assert_eq!(result[[2, 2]], 9.0);
     }
+
+    /// Gaps of up to 6 samples in a sum of sines around a level
+    #[test]
+    fn gaps_are_filled() {
+        let n = 200;
+        let clean = Array1::from_shape_fn(n, |i| {
+            let t = i as f64 * std::f64::consts::TAU / n as f64;
+            5.0 + (4.0 * t).sin() + 0.5 * (9.0 * t + 1.0).cos()
+        });
+        let mut signal = clean.clone();
+        for (start, end) in [
+            (20, 26),
+            (50, 51),
+            (90, 93),
+            (91, 95),
+            (140, 146),
+            (170, 172),
+        ] {
+            signal.slice_mut(s![start..end]).fill(f64::NAN);
+        }
+        let rms = |method, config: &InterpolationConfig| {
+            let found = interpolate(&signal, method, config).expect("interpolation");
+            for (x, y) in found.iter().zip(&signal) {
+                assert!(y.is_nan() || x == y);
+            }
+            let error: f64 = (&found - &clean).iter().map(|d| d * d).sum();
+            (error / 21.0).sqrt()
+        };
+        let config = InterpolationConfig::default();
+        let linear = rms(InterpolationMethod::Linear, &config);
+        for (method, limit) in [
+            (InterpolationMethod::GaussianProcess, 0.05),
+            (InterpolationMethod::Sinc, 0.01),
+            (InterpolationMethod::Spectral, 0.01),
+            (InterpolationMethod::CubicSpline, 0.5),
+            (InterpolationMethod::CubicHermite, 1.0),
+            (InterpolationMethod::MinimumEnergy, 0.5),
+            (InterpolationMethod::Kriging, 1.5),
+            (InterpolationMethod::RBF, 0.5),
+        ] {
+            let error = rms(method, &config);
+            assert!(error < limit * linear, "{method:?} {error} {linear}");
+        }
+        let known = InterpolationConfig {
+            frequency_constraint: true,
+            cutoff_frequency: 0.05,
+            convergence_threshold: 1e-12,
+            ..config
+        };
+        assert!(rms(InterpolationMethod::Spectral, &known) < 1e-7);
+        assert!(rms(InterpolationMethod::Sinc, &known) < 1e-3 * linear);
+    }
+
+    /// Values of the formulas with NumPy
+    #[test]
+    fn reference_values() {
+        let nan = f64::NAN;
+        let signal = Array1::from(vec![1.0, nan, 3.0, 2.0, nan, nan, 5.0, 4.0]);
+        let found = gaussian_process_interpolate(&signal, 2.0, 1.5, 0.01).expect("GP");
+        for (k, expected) in
+            [1, 4, 5]
+                .into_iter()
+                .zip([2.6279922065001986, 2.389377005067185, 3.9404962417619176])
+        {
+            assert!(
+                (found[k] - expected).abs() < 1e-12,
+                "{} {expected}",
+                found[k]
+            );
+        }
+        for signal in [vec![nan, 2.0], vec![2.0, nan]] {
+            for method in [
+                InterpolationMethod::GaussianProcess,
+                InterpolationMethod::Sinc,
+                InterpolationMethod::Spectral,
+                InterpolationMethod::MinimumEnergy,
+            ] {
+                let signal = Array1::from(signal.clone());
+                let found = interpolate(&signal, method, &InterpolationConfig::default());
+                assert!(found
+                    .expect("interpolation")
+                    .iter()
+                    .all(|x| (x - 2.0).abs() < 1e-12));
+            }
+        }
+    }
 }
