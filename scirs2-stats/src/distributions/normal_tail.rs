@@ -46,7 +46,7 @@ pub(crate) fn exp_neg_dd(hi: f64, lo: f64) -> f64 {
 }
 
 /// 20-point Gauss–Legendre nodes on (0, 1) (positive half) and weights.
-const GL_NODES: [f64; 10] = [
+pub(super) const GL_NODES: [f64; 10] = [
     0.993_128_599_185_094_9,
     0.963_971_927_277_913_8,
     0.912_234_428_251_326,
@@ -58,7 +58,7 @@ const GL_NODES: [f64; 10] = [
     0.227_785_851_141_645_07,
     0.076_526_521_133_497_34,
 ];
-const GL_WEIGHTS: [f64; 10] = [
+pub(super) const GL_WEIGHTS: [f64; 10] = [
     0.017_614_007_139_152_118,
     0.040_601_429_800_386_94,
     0.062_672_048_334_109_07,

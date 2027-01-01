@@ -29,6 +29,7 @@ pub mod normal;
 mod normal_tail;
 pub mod pareto;
 pub mod poisson;
+mod special;
 pub mod student_t;
 pub mod uniform;
 pub mod weibull;
@@ -36,6 +37,7 @@ pub mod weibull;
 pub mod generalized_pareto;
 pub mod stable;
 pub mod truncated;
+mod truncated_kernel;
 pub mod tweedie;
 pub mod validation;
 

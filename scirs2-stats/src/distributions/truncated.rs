@@ -35,6 +35,7 @@
 //! ```
 
 use super::normal_tail::{div_dd, two_sum, Point, TruncStdNormal};
+use super::truncated_kernel::{Family, TruncatedKernel};
 use crate::error::{StatsError, StatsResult};
 use crate::traits::{ContinuousDistribution, Distribution};
 use scirs2_core::ndarray::Array1;
@@ -480,8 +481,8 @@ pub struct TruncatedExponential<F: Float> {
     pub lower: F,
     /// Upper truncation bound
     pub upper: F,
-    /// Normalization: F(upper) - F(lower)
-    z: F,
+    /// rate, lower bound, and `rate * (upper - lower)`
+    params: [f64; 3],
 }
 
 impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
@@ -497,30 +498,20 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
     ///
     /// Returns error if rate <= 0, lower < 0, or lower >= upper.
     pub fn new(rate: F, lower: F, upper: F) -> StatsResult<Self> {
-        if rate <= F::zero() {
+        let ([rate_f, lower_f], upper_f) = to_parameters([rate, lower], upper)?;
+        if rate_f <= 0.0 {
             return Err(StatsError::InvalidArgument(
                 "rate must be positive".to_string(),
             ));
         }
-        if lower < F::zero() {
+        if lower_f < 0.0 {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be >= 0 for exponential distribution".to_string(),
             ));
         }
-        if lower >= upper {
+        if lower_f >= upper_f {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be strictly less than upper bound".to_string(),
-            ));
-        }
-
-        // CDF of exponential: 1 - exp(-λx)
-        let cdf_lower = F::one() - (-rate * lower).exp();
-        let cdf_upper = F::one() - (-rate * upper).exp();
-        let z = cdf_upper - cdf_lower;
-
-        if z <= F::zero() {
-            return Err(StatsError::InvalidArgument(
-                "Normalization constant is zero".to_string(),
             ));
         }
 
@@ -528,24 +519,36 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
             rate,
             lower,
             upper,
-            z,
+            params: [rate_f, lower_f, rate_f * (upper_f - lower_f)],
         })
+    }
+
+    // The exponential distribution is memoryless: X - lower is an exponential variable
+    // truncated to [0, upper - lower]. All methods work with that distance, which keeps the
+    // factor exp(-rate * lower) (0 far out in the tail) out of every formula.
+
+    /// `rate * (x - lower)`
+    fn scaled_distance(&self, x: F) -> f64 {
+        let [rate, lower, _] = self.params;
+        rate * (x.to_f64().unwrap_or(f64::NAN) - lower)
     }
 
     /// PDF of the truncated exponential at x.
     pub fn pdf(&self, x: F) -> F {
-        if x < self.lower || x > self.upper {
-            return F::zero();
-        }
-        self.rate * (-self.rate * x).exp() / self.z
+        from_f64(self.ln_density(x).exp())
     }
 
     /// Log-PDF of the truncated exponential at x.
     pub fn logpdf(&self, x: F) -> F {
+        from_f64(self.ln_density(x))
+    }
+
+    fn ln_density(&self, x: F) -> f64 {
         if x < self.lower || x > self.upper {
-            return F::neg_infinity();
+            return f64::NEG_INFINITY;
         }
-        self.rate.ln() - self.rate * x - self.z.ln()
+        let [rate, _, width] = self.params;
+        rate.ln() - self.scaled_distance(x) - (-(-width).exp_m1()).ln()
     }
 
     /// CDF of the truncated exponential at x.
@@ -556,8 +559,8 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
         if x >= self.upper {
             return F::one();
         }
-        let cdf_lower = F::one() - (-self.rate * self.lower).exp();
-        ((F::one() - (-self.rate * x).exp()) - cdf_lower) / self.z
+        let [_, _, width] = self.params;
+        from_f64((-self.scaled_distance(x)).exp_m1() / (-width).exp_m1())
     }
 
     /// Inverse CDF (quantile function).
@@ -566,7 +569,7 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
     ///
     /// Returns error if p is outside [0, 1].
     pub fn ppf(&self, p: F) -> StatsResult<F> {
-        if p < F::zero() || p > F::one() {
+        if !(p >= F::zero() && p <= F::one()) {
             return Err(StatsError::InvalidArgument(
                 "probability p must be in [0, 1]".to_string(),
             ));
@@ -577,10 +580,16 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
         if p == F::one() {
             return Ok(self.upper);
         }
-        // x = -ln(1 - (CDF(lower) + p*Z)) / rate
-        let cdf_lower = F::one() - (-self.rate * self.lower).exp();
-        let target_cdf = cdf_lower + p * self.z;
-        Ok(-(F::one() - target_cdf).ln() / self.rate)
+        let [rate, lower, width] = self.params;
+        let p = p.to_f64().unwrap_or(f64::NAN);
+        // exp(-distance) = 1 - p (1 - exp(-width))
+        let distance = if p <= 0.5 {
+            -(p * (-width).exp_m1()).ln_1p()
+        } else {
+            -((1.0 - p) + p * (-width).exp()).ln()
+        };
+        let x: F = from_f64(lower + distance / rate);
+        Ok(x.max(self.lower).min(self.upper))
     }
 
     /// Generate random samples using the inverse-CDF method.
@@ -608,49 +617,72 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedExponential<F> {
 
     /// Mean of the truncated exponential.
     ///
-    /// Formula: (1/λ) + (lower·exp(-λ·lower) - upper·exp(-λ·upper)) / Z  ─ simplified
+    /// With `w = λ (upper - lower)`: `lower + (1 - w / (e^w - 1)) / λ`
     pub fn mean(&self) -> F {
-        // E[X | a ≤ X ≤ b] = (1/λ) + (a·e^{-λa} - b·e^{-λb}) / (e^{-λa} - e^{-λb})
-        //                        or equivalently using the normalization Z
-        let ea = (-self.rate * self.lower).exp();
-        let eb = (-self.rate * self.upper).exp();
-        let denom = ea - eb; // = Z / rate  (since Z = (1-eb) - (1-ea) = ea-eb)
-        if denom.abs() < F::from(1e-15).expect("F::from should not fail for 1e-15") {
-            // When interval is very short, mean ≈ midpoint
-            (self.lower + self.upper) / F::from(2.0).expect("F::from should not fail for 2.0")
+        let [rate, lower, width] = self.params;
+        // 1 - w / (e^w - 1) = (e^w - 1 - w) / (e^w - 1)
+        let mean_distance = if width < 1.0 {
+            exp_series(width, 2, 1) / width.exp_m1()
+        } else if width > 700.0 {
+            1.0
         } else {
-            F::one() / self.rate + (self.lower * ea - self.upper * eb) / denom
-        }
+            1.0 - width / width.exp_m1()
+        };
+        from_f64(lower + mean_distance / rate)
     }
 
     /// Variance of the truncated exponential.
+    ///
+    /// With `h = λ (upper - lower) / 2`: `(1 - (h / sinh h)^2) / λ^2`
     pub fn var(&self) -> F {
-        let mu = self.mean();
-        // Use E[X²] - (E[X])²; E[X²] via integration by parts
-        let ea = (-self.rate * self.lower).exp();
-        let eb = (-self.rate * self.upper).exp();
-        let denom = ea - eb;
-        if denom.abs() < F::from(1e-15).expect("F::from should not fail for 1e-15") {
-            let half_width =
-                (self.upper - self.lower) / F::from(2.0).expect("F::from should not fail for 2.0");
-            return half_width * half_width
-                / F::from(3.0).expect("F::from should not fail for 3.0");
-        }
-        let two_over_lam2 =
-            F::from(2.0).expect("F::from should not fail for 2.0") / (self.rate * self.rate);
-        let ex2 = two_over_lam2
-            + (self.lower * self.lower * ea - self.upper * self.upper * eb) / denom
-            + (F::from(2.0).expect("F::from should not fail for 2.0") / self.rate)
-                * (self.lower * ea - self.upper * eb)
-                / denom;
-        let var_raw = ex2 - mu * mu;
-        // Clamp to avoid floating-point negatives
-        if var_raw < F::zero() {
-            F::zero()
+        let [rate, _, width] = self.params;
+        let h = 0.5 * width;
+        let (ratio, complement) = if h < 1.0 {
+            // sinh h - h = h^3/3! + h^5/5! + ...
+            (h / h.sinh(), exp_series(h, 3, 2) / h.sinh())
+        } else if h > 700.0 {
+            (0.0, 1.0)
         } else {
-            var_raw
+            let ratio = h / h.sinh();
+            (ratio, 1.0 - ratio)
+        };
+        from_f64(complement * (1.0 + ratio) / rate / rate)
+    }
+}
+
+/// `F` for an `f64` result, `NaN` if it has no representation
+fn from_f64<F: Float>(value: f64) -> F {
+    F::from(value).unwrap_or_else(F::nan)
+}
+
+/// Parameters as `f64`; all must be finite, except for `upper`, which may be infinite.
+fn to_parameters<F: Float, const N: usize>(
+    finite: [F; N],
+    upper: F,
+) -> StatsResult<([f64; N], f64)> {
+    let finite = finite.map(|value| value.to_f64().unwrap_or(f64::NAN));
+    let upper = upper.to_f64().unwrap_or(f64::NAN);
+    if finite.iter().any(|value| !value.is_finite()) || upper.is_nan() {
+        return Err(StatsError::InvalidArgument(
+            "parameters must be finite; only the upper bound may be infinite".to_string(),
+        ));
+    }
+    Ok((finite, upper))
+}
+
+/// `x^first / first! + x^(first + step) / (first + step)! + ...` for `0 <= x <= 1`
+fn exp_series(x: f64, first: u32, step: u32) -> f64 {
+    let mut term = 1.0;
+    let mut index = 0;
+    let mut sum = 0.0;
+    while index < 24 {
+        index += 1;
+        term *= x / index as f64;
+        if index >= first && (index - first) % step == 0 {
+            sum += term;
         }
     }
+    sum
 }
 
 // ============================================================
@@ -684,8 +716,7 @@ pub struct TruncatedGamma<F: Float> {
     pub lower: F,
     /// Upper truncation bound
     pub upper: F,
-    /// Normalization constant: Γ_reg(α, β·lower) - ... Actually CDF(upper) - CDF(lower)
-    z: F,
+    kernel: TruncatedKernel,
 }
 
 impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedGamma<F> {
@@ -702,83 +733,69 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedGamma<F> {
     ///
     /// Returns error if shape <= 0, rate <= 0, lower < 0, or lower >= upper.
     pub fn new(shape: F, rate: F, lower: F, upper: F) -> StatsResult<Self> {
-        if shape <= F::zero() {
+        let ([shape_f, rate_f, lower_f], upper_f) = to_parameters([shape, rate, lower], upper)?;
+        if shape_f <= 0.0 {
             return Err(StatsError::InvalidArgument(
                 "shape must be positive".to_string(),
             ));
         }
-        if rate <= F::zero() {
+        if rate_f <= 0.0 {
             return Err(StatsError::InvalidArgument(
                 "rate must be positive".to_string(),
             ));
         }
-        if lower < F::zero() {
+        if lower_f < 0.0 {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be >= 0 for gamma distribution".to_string(),
             ));
         }
-        if lower >= upper {
+        if lower_f >= upper_f {
             return Err(StatsError::InvalidArgument(
                 "lower bound must be strictly less than upper bound".to_string(),
             ));
         }
 
-        let cdf_lower = gamma_cdf(shape, rate, lower);
-        let cdf_upper = gamma_cdf(shape, rate, upper);
-        let z = cdf_upper - cdf_lower;
-
-        if z <= F::from(1e-15).expect("F::from should not fail for 1e-15") {
-            return Err(StatsError::InvalidArgument(
-                "Normalization constant is effectively zero; \
-                 truncation interval may be too narrow or outside main support"
-                    .to_string(),
-            ));
-        }
+        let family = Family::Gamma {
+            shape: shape_f,
+            rate: rate_f,
+        };
+        let kernel = TruncatedKernel::new(family, lower_f, upper_f).ok_or_else(|| {
+            StatsError::InvalidArgument(
+                "the density cannot be normalized on the truncation interval".to_string(),
+            )
+        })?;
 
         Ok(Self {
             shape,
             rate,
             lower,
             upper,
-            z,
+            kernel,
         })
     }
 
     /// PDF of the truncated gamma at x.
     pub fn pdf(&self, x: F) -> F {
-        if x < self.lower || x > self.upper {
-            return F::zero();
-        }
-        gamma_pdf(self.shape, self.rate, x) / self.z
+        self.logpdf(x).exp()
     }
 
     /// Log-PDF of the truncated gamma at x.
     pub fn logpdf(&self, x: F) -> F {
-        if x < self.lower || x > self.upper {
-            return F::neg_infinity();
-        }
-        gamma_logpdf(self.shape, self.rate, x) - self.z.ln()
+        from_f64(self.kernel.ln_pdf(x.to_f64().unwrap_or(f64::NAN)))
     }
 
     /// CDF of the truncated gamma at x.
     pub fn cdf(&self, x: F) -> F {
-        if x <= self.lower {
-            return F::zero();
-        }
-        if x >= self.upper {
-            return F::one();
-        }
-        let cdf_lower = gamma_cdf(self.shape, self.rate, self.lower);
-        (gamma_cdf(self.shape, self.rate, x) - cdf_lower) / self.z
+        from_f64(self.kernel.cdf(x.to_f64().unwrap_or(f64::NAN)))
     }
 
-    /// Inverse CDF via bisection.
+    /// Inverse CDF.
     ///
     /// # Errors
     ///
     /// Returns error if p is outside [0, 1].
     pub fn ppf(&self, p: F) -> StatsResult<F> {
-        if p < F::zero() || p > F::one() {
+        if !(p >= F::zero() && p <= F::one()) {
             return Err(StatsError::InvalidArgument(
                 "probability p must be in [0, 1]".to_string(),
             ));
@@ -789,22 +806,8 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedGamma<F> {
         if p == F::one() {
             return Ok(self.upper);
         }
-        // Bisection on the CDF
-        let mut lo = self.lower;
-        let mut hi = self.upper;
-        let eps = F::from(1e-10).expect("F::from should not fail for 1e-10");
-        for _ in 0..100 {
-            let mid = (lo + hi) / F::from(2.0).expect("F::from should not fail for 2.0");
-            if self.cdf(mid) < p {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            if hi - lo < eps {
-                break;
-            }
-        }
-        Ok((lo + hi) / F::from(2.0).expect("F::from should not fail for 2.0"))
+        let x: F = from_f64(self.kernel.quantile(p.to_f64().unwrap_or(f64::NAN)));
+        Ok(x.max(self.lower).min(self.upper))
     }
 
     /// Generate random samples using the inverse-CDF method.
@@ -830,215 +833,15 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedGamma<F> {
         Ok(Array1::from_vec(samples))
     }
 
-    /// Mean of the truncated gamma (numerical via quadrature).
+    /// Mean of the truncated gamma.
     pub fn mean(&self) -> F {
-        // Numerical integration via midpoint rule (100 points)
-        let n = 200usize;
-        let h =
-            (self.upper - self.lower) / F::from(n).expect("F::from should not fail for usize n");
-        let mut sum = F::zero();
-        for i in 0..n {
-            let x = self.lower
-                + h * F::from(i).expect("F::from should not fail for usize i")
-                + h / F::from(2.0).expect("F::from should not fail for 2.0");
-            sum = sum + x * self.pdf(x);
-        }
-        sum * h
+        from_f64(self.kernel.moments().0)
     }
 
-    /// Variance of the truncated gamma (numerical via quadrature).
+    /// Variance of the truncated gamma.
     pub fn var(&self) -> F {
-        let mu = self.mean();
-        let n = 200usize;
-        let h =
-            (self.upper - self.lower) / F::from(n).expect("F::from should not fail for usize n");
-        let mut sum = F::zero();
-        for i in 0..n {
-            let x = self.lower
-                + h * F::from(i).expect("F::from should not fail for usize i")
-                + h / F::from(2.0).expect("F::from should not fail for 2.0");
-            let diff = x - mu;
-            sum = sum + diff * diff * self.pdf(x);
-        }
-        let v = sum * h;
-        if v < F::zero() {
-            F::zero()
-        } else {
-            v
-        }
+        from_f64(self.kernel.moments().1)
     }
-}
-
-// ============================================================
-// Gamma distribution helpers
-// ============================================================
-
-/// Gamma PDF: f(x) = β^α / Γ(α) * x^(α-1) * exp(-β*x)
-fn gamma_pdf<F: Float>(shape: F, rate: F, x: F) -> F {
-    if x <= F::zero() {
-        return F::zero();
-    }
-    gamma_logpdf(shape, rate, x).exp()
-}
-
-fn gamma_logpdf<F: Float>(shape: F, rate: F, x: F) -> F {
-    if x <= F::zero() {
-        return F::neg_infinity();
-    }
-    shape * rate.ln() - log_gamma(shape) + (shape - F::one()) * x.ln() - rate * x
-}
-
-/// Regularized incomplete gamma function P(a, x) via series expansion
-/// (for the CDF: P(shape, rate*x))
-fn gamma_cdf<F: Float>(shape: F, rate: F, x: F) -> F {
-    if x <= F::zero() {
-        return F::zero();
-    }
-    let x_scaled: F = rate * x;
-    regularized_inc_gamma(shape, x_scaled)
-}
-
-/// Regularized incomplete gamma P(a, x) via series for x < a+1 and CF for x >= a+1
-fn regularized_inc_gamma<F: Float>(a: F, x: F) -> F {
-    if x < F::zero() {
-        return F::zero();
-    }
-    if x == F::zero() {
-        return F::zero();
-    }
-    if x < a + F::one() {
-        // Series expansion
-        inc_gamma_series(a, x)
-    } else {
-        // Continued fraction (complement)
-        F::one() - inc_gamma_cf(a, x)
-    }
-}
-
-/// Series expansion for the lower incomplete gamma function
-fn inc_gamma_series<F: Float>(a: F, x: F) -> F {
-    let max_iter = 200;
-    let eps = F::from(3e-7).expect("F::from should not fail for 3e-7");
-
-    let log_gam_a = log_gamma(a);
-    let lnx = x.ln();
-
-    let mut ap = a;
-    let mut sum = F::one() / a;
-    let mut del = sum;
-
-    for _ in 0..max_iter {
-        ap = ap + F::one();
-        del = del * x / ap;
-        sum = sum + del;
-        if del.abs() < sum.abs() * eps {
-            break;
-        }
-    }
-
-    let result = sum * (-(x) + a * lnx - log_gam_a).exp();
-    if result > F::one() {
-        F::one()
-    } else {
-        result
-    }
-}
-
-/// Continued fraction for the upper incomplete gamma function
-fn inc_gamma_cf<F: Float>(a: F, x: F) -> F {
-    let max_iter = 200;
-    let eps = F::from(3e-7).expect("F::from should not fail for 3e-7");
-    let fpmin = F::from(1e-300).expect("F::from should not fail for 1e-300");
-
-    let log_gam_a = log_gamma(a);
-    let lnx = x.ln();
-
-    let mut b = x + F::one() - a;
-    let mut c = F::one() / fpmin;
-    let mut d = F::one() / b;
-    let mut h = d;
-
-    for i in 1..=max_iter {
-        let fi = F::from(i).expect("F::from should not fail for loop index i");
-        let an = -fi * (fi - a);
-        b = b + F::from(2.0).expect("F::from should not fail for 2.0");
-        d = an * d + b;
-        if d.abs() < fpmin {
-            d = fpmin;
-        }
-        c = b + an / c;
-        if c.abs() < fpmin {
-            c = fpmin;
-        }
-        d = F::one() / d;
-        let del = d * c;
-        h = h * del;
-        if (del - F::one()).abs() < eps {
-            break;
-        }
-    }
-
-    let result = h * (-(x) + a * lnx - log_gam_a).exp();
-    if result > F::one() {
-        F::one()
-    } else {
-        result
-    }
-}
-
-/// Natural logarithm of the Gamma function via Stirling's approximation
-/// (Lanczos approximation, g=7, n=9)
-fn log_gamma<F: Float>(x: F) -> F {
-    // Lanczos coefficients for g=7
-    let c = [
-        0.99999999999980993_f64,
-        676.5203681218851_f64,
-        -1259.1392167224028_f64,
-        771.323_428_777_653_1_f64,
-        -176.615_029_162_140_6_f64,
-        12.507_343_278_686_905_f64,
-        -0.138_571_095_265_720_12_f64,
-        9.984_369_578_019_572e-6_f64,
-        1.505_632_735_149_311_6e-7_f64,
-    ];
-
-    let x_f64: f64 = NumCast::from(x).unwrap_or(1.0);
-
-    if x_f64 < 0.5 {
-        // Reflection formula: Γ(x)Γ(1-x) = π/sin(πx)
-        let result = std::f64::consts::PI.ln()
-            - (std::f64::consts::PI * x_f64).sin().ln()
-            - log_gamma_f64(1.0 - x_f64);
-        return F::from(result).expect("F::from should not fail for log_gamma result");
-    }
-
-    F::from(log_gamma_f64(x_f64)).expect("F::from should not fail for log_gamma_f64 result")
-}
-
-fn log_gamma_f64(x: f64) -> f64 {
-    let c = [
-        0.99999999999980993_f64,
-        676.5203681218851_f64,
-        -1259.1392167224028_f64,
-        771.3234287776531_f64,
-        -176.6150291621406_f64,
-        12.507343278686905_f64,
-        -0.13857109526572012_f64,
-        9.984369578019572e-6_f64,
-        1.5056327351493116e-7_f64,
-    ];
-    if x < 0.5 {
-        let v =
-            std::f64::consts::PI - (std::f64::consts::PI * x).sin().ln() - log_gamma_f64(1.0 - x);
-        return v;
-    }
-    let x = x - 1.0;
-    let mut s = c[0];
-    for (i, &ci) in c[1..].iter().enumerate() {
-        s += ci / (x + (i + 1) as f64);
-    }
-    let t = x + 7.5; // g + 0.5
-    (2.0 * std::f64::consts::PI).sqrt().ln() + t.ln() * (x + 0.5) - t + s.ln()
 }
 
 // ============================================================
@@ -1069,8 +872,7 @@ pub struct TruncatedBeta<F: Float> {
     pub lower: F,
     /// Upper truncation bound (in [0, 1])
     pub upper: F,
-    /// Normalization constant
-    z: F,
+    kernel: TruncatedKernel,
 }
 
 impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedBeta<F> {
@@ -1087,69 +889,70 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedBeta<F> {
     ///
     /// Returns error if parameters are invalid.
     pub fn new(alpha: F, beta_param: F, lower: F, upper: F) -> StatsResult<Self> {
-        if alpha <= F::zero() {
+        let ([alpha_f, beta_f, lower_f], upper_f) =
+            to_parameters([alpha, beta_param, lower], upper)?;
+        if alpha_f <= 0.0 {
             return Err(StatsError::InvalidArgument(
                 "alpha must be positive".to_string(),
             ));
         }
-        if beta_param <= F::zero() {
+        if beta_f <= 0.0 {
             return Err(StatsError::InvalidArgument(
                 "beta must be positive".to_string(),
             ));
         }
-        if lower < F::zero() || lower >= F::one() {
+        if !(0.0..1.0).contains(&lower_f) {
             return Err(StatsError::InvalidArgument(
                 "lower must be in [0, 1)".to_string(),
             ));
         }
-        if upper <= lower || upper > F::one() {
+        if upper_f <= lower_f || upper_f > 1.0 {
             return Err(StatsError::InvalidArgument(
                 "upper must be in (lower, 1]".to_string(),
             ));
         }
 
-        let cdf_lower = beta_cdf(alpha, beta_param, lower);
-        let cdf_upper = beta_cdf(alpha, beta_param, upper);
-        let z = cdf_upper - cdf_lower;
-
-        if z <= F::from(1e-15).expect("F::from should not fail for 1e-15") {
-            return Err(StatsError::InvalidArgument(
-                "Normalization constant is effectively zero".to_string(),
-            ));
-        }
+        let family = Family::Beta {
+            a: alpha_f,
+            b: beta_f,
+        };
+        let kernel = TruncatedKernel::new(family, lower_f, upper_f).ok_or_else(|| {
+            StatsError::InvalidArgument(
+                "the density cannot be normalized on the truncation interval".to_string(),
+            )
+        })?;
 
         Ok(Self {
             alpha,
             beta_param,
             lower,
             upper,
-            z,
+            kernel,
         })
     }
 
     /// PDF of the truncated beta at x.
     pub fn pdf(&self, x: F) -> F {
-        if x < self.lower || x > self.upper {
-            return F::zero();
-        }
-        beta_pdf(self.alpha, self.beta_param, x) / self.z
+        self.logpdf(x).exp()
+    }
+
+    /// Log-PDF of the truncated beta at x.
+    pub fn logpdf(&self, x: F) -> F {
+        from_f64(self.kernel.ln_pdf(x.to_f64().unwrap_or(f64::NAN)))
     }
 
     /// CDF of the truncated beta at x.
     pub fn cdf(&self, x: F) -> F {
-        if x <= self.lower {
-            return F::zero();
-        }
-        if x >= self.upper {
-            return F::one();
-        }
-        let cdf_lower = beta_cdf(self.alpha, self.beta_param, self.lower);
-        (beta_cdf(self.alpha, self.beta_param, x) - cdf_lower) / self.z
+        from_f64(self.kernel.cdf(x.to_f64().unwrap_or(f64::NAN)))
     }
 
-    /// Inverse CDF via bisection.
+    /// Inverse CDF.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if p is outside [0, 1].
     pub fn ppf(&self, p: F) -> StatsResult<F> {
-        if p < F::zero() || p > F::one() {
+        if !(p >= F::zero() && p <= F::one()) {
             return Err(StatsError::InvalidArgument(
                 "probability p must be in [0, 1]".to_string(),
             ));
@@ -1160,21 +963,8 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedBeta<F> {
         if p == F::one() {
             return Ok(self.upper);
         }
-        let mut lo = self.lower;
-        let mut hi = self.upper;
-        let eps = F::from(1e-10).expect("F::from should not fail for 1e-10");
-        for _ in 0..100 {
-            let mid = (lo + hi) / F::from(2.0).expect("F::from should not fail for 2.0");
-            if self.cdf(mid) < p {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            if hi - lo < eps {
-                break;
-            }
-        }
-        Ok((lo + hi) / F::from(2.0).expect("F::from should not fail for 2.0"))
+        let x: F = from_f64(self.kernel.quantile(p.to_f64().unwrap_or(f64::NAN)));
+        Ok(x.max(self.lower).min(self.upper))
     }
 
     /// Generate random samples.
@@ -1200,135 +990,15 @@ impl<F: Float + NumCast + Debug + std::fmt::Display> TruncatedBeta<F> {
         Ok(Array1::from_vec(samples))
     }
 
-    /// Mean of the truncated Beta (numerical).
+    /// Mean of the truncated beta.
     pub fn mean(&self) -> F {
-        let n = 200usize;
-        let h =
-            (self.upper - self.lower) / F::from(n).expect("F::from should not fail for usize n");
-        let mut sum = F::zero();
-        for i in 0..n {
-            let x = self.lower
-                + h * F::from(i).expect("F::from should not fail for usize i")
-                + h / F::from(2.0).expect("F::from should not fail for 2.0");
-            sum = sum + x * self.pdf(x);
-        }
-        sum * h
+        from_f64(self.kernel.moments().0)
     }
 
-    /// Variance of the truncated Beta (numerical).
+    /// Variance of the truncated beta.
     pub fn var(&self) -> F {
-        let mu = self.mean();
-        let n = 200usize;
-        let h =
-            (self.upper - self.lower) / F::from(n).expect("F::from should not fail for usize n");
-        let mut sum = F::zero();
-        for i in 0..n {
-            let x = self.lower
-                + h * F::from(i).expect("F::from should not fail for usize i")
-                + h / F::from(2.0).expect("F::from should not fail for 2.0");
-            let diff = x - mu;
-            sum = sum + diff * diff * self.pdf(x);
-        }
-        let v = sum * h;
-        if v < F::zero() {
-            F::zero()
-        } else {
-            v
-        }
+        from_f64(self.kernel.moments().1)
     }
-}
-
-// ============================================================
-// Beta distribution helpers
-// ============================================================
-
-fn beta_pdf<F: Float>(a: F, b: F, x: F) -> F {
-    if x <= F::zero() || x >= F::one() {
-        return F::zero();
-    }
-    let log_beta_ab = log_beta(a, b);
-    ((a - F::one()) * x.ln() + (b - F::one()) * (F::one() - x).ln() - log_beta_ab).exp()
-}
-
-fn beta_cdf<F: Float>(a: F, b: F, x: F) -> F {
-    if x <= F::zero() {
-        return F::zero();
-    }
-    if x >= F::one() {
-        return F::one();
-    }
-    regularized_inc_beta(a, b, x)
-}
-
-fn log_beta<F: Float>(a: F, b: F) -> F {
-    log_gamma(a) + log_gamma(b) - log_gamma(a + b)
-}
-
-/// Regularized incomplete beta function I_x(a, b) via continued fraction
-fn regularized_inc_beta<F: Float>(a: F, b: F, x: F) -> F {
-    if x < (a + F::one()) / (a + b + F::from(2.0).expect("F::from should not fail for 2.0")) {
-        inc_beta_cf(a, b, x) * beta_prefactor(a, b, x)
-    } else {
-        F::one() - inc_beta_cf(b, a, F::one() - x) * beta_prefactor(b, a, F::one() - x)
-    }
-}
-
-fn beta_prefactor<F: Float>(a: F, b: F, x: F) -> F {
-    (a * x.ln() + b * (F::one() - x).ln() - log_beta(a, b)).exp() / a
-}
-
-fn inc_beta_cf<F: Float>(a: F, b: F, x: F) -> F {
-    let max_iter = 200;
-    let eps = F::from(3e-7).expect("F::from should not fail for 3e-7");
-    let fpmin = F::from(1e-300).expect("F::from should not fail for 1e-300");
-
-    let qab = a + b;
-    let qap = a + F::one();
-    let qam = a - F::one();
-
-    let mut c = F::one();
-    let mut d = F::one() - qab * x / qap;
-    if d.abs() < fpmin {
-        d = fpmin;
-    }
-    d = F::one() / d;
-    let mut h = d;
-
-    for m in 1..=max_iter {
-        let mf = F::from(m).expect("F::from should not fail for loop index m");
-        let two_mf = F::from(2 * m).expect("F::from should not fail for 2*m");
-
-        // Even step
-        let aa = mf * (b - mf) * x / ((qam + two_mf) * (a + two_mf));
-        d = F::one() + aa * d;
-        if d.abs() < fpmin {
-            d = fpmin;
-        }
-        c = F::one() + aa / c;
-        if c.abs() < fpmin {
-            c = fpmin;
-        }
-        d = F::one() / d;
-        h = h * d * c;
-
-        // Odd step
-        let aa = -(a + mf) * (qab + mf) * x / ((a + two_mf) * (qap + two_mf));
-        d = F::one() + aa * d;
-        if d.abs() < fpmin {
-            d = fpmin;
-        }
-        c = F::one() + aa / c;
-        if c.abs() < fpmin {
-            c = fpmin;
-        }
-        d = F::one() / d;
-        let del = d * c;
-        h = h * del;
-        if (del - F::one()).abs() < eps {
-            break;
-        }
-    }
-    h
 }
 
 // ============================================================
@@ -1610,6 +1280,291 @@ mod tests {
                 x,
                 c
             );
+        }
+    }
+
+    fn assert_close(got: f64, want: f64, tol: f64, what: &str) {
+        assert!(
+            (got - want).abs() <= tol * want.abs(),
+            "{what}: got {got:e}, want {want:e}"
+        );
+    }
+
+    /// Far tail, infinite upper bound, and very narrow intervals. References: mpmath.
+    #[test]
+    fn test_truncated_exponential_references() {
+        // rate, lower, upper, x, p, [pdf(x), cdf(x), ppf(p), mean, var]
+        let cases: [(f64, f64, f64, f64, f64, [f64; 5]); 5] = [
+            (
+                1.0,
+                40.0,
+                43.0,
+                41.0,
+                0.25,
+                [
+                    0.38715474071643406,
+                    0.66524095577482189,
+                    40.271222586587537,
+                    40.842812910526232,
+                    0.50373095048146213,
+                ],
+            ),
+            (
+                2.0,
+                1000.0,
+                f64::INFINITY,
+                1000.3,
+                0.9,
+                [
+                    1.0976232721881527,
+                    0.45118836390592365,
+                    1001.151292546497,
+                    1000.5,
+                    0.25,
+                ],
+            ),
+            (
+                1.0,
+                3.0,
+                3.0 + 1e-9,
+                3.0 + 4e-10,
+                0.75,
+                [
+                    999999917.35963585,
+                    0.40000000012000001,
+                    3.0000000007500001,
+                    3.0000000005,
+                    8.3333347123395737e-20,
+                ],
+            ),
+            (
+                0.5,
+                0.0,
+                3.0,
+                1.0,
+                0.3,
+                [
+                    0.39036826286660711,
+                    0.50648039105565403,
+                    0.53069589754387995,
+                    1.1383492496333953,
+                    0.67260573329285281,
+                ],
+            ),
+            (
+                3.0,
+                0.0,
+                1e4,
+                0.5,
+                0.6,
+                [
+                    0.66939048044528949,
+                    0.77686983985157017,
+                    0.30543024395805167,
+                    0.33333333333333333,
+                    0.11111111111111111,
+                ],
+            ),
+        ];
+        for (rate, lower, upper, x, p, [pdf, cdf, ppf, mean, var]) in cases {
+            let te = TruncatedExponential::new(rate, lower, upper).expect("valid parameters");
+            assert_close(te.pdf(x), pdf, 1e-13, "pdf");
+            assert_close(te.logpdf(x), pdf.ln(), 1e-13, "logpdf");
+            assert_close(te.cdf(x), cdf, 1e-13, "cdf");
+            assert_close(te.ppf(p).expect("valid p"), ppf, 1e-15, "ppf");
+            assert_close(te.mean(), mean, 1e-15, "mean");
+            assert_close(te.var(), var, 1e-14, "var");
+        }
+        let te = TruncatedExponential::new(2.0, 1000.0, f64::INFINITY).expect("valid parameters");
+        assert_eq!(te.ppf(1.0).expect("valid p"), f64::INFINITY);
+        assert!(te
+            .rvs(100, Some(1))
+            .expect("sampling")
+            .iter()
+            .all(|&x| x >= 1000.0 && x < 1030.0));
+    }
+
+    #[test]
+    fn test_truncated_invalid_bounds() {
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        assert!(TruncatedExponential::new(1.0, nan, 3.0).is_err());
+        assert!(TruncatedExponential::new(1.0, 1.0, nan).is_err());
+        assert!(TruncatedExponential::new(inf, 1.0, 2.0).is_err());
+        assert!(TruncatedExponential::new(1.0, inf, inf).is_err());
+        assert!(TruncatedGamma::new(1.0, nan, 1.0, 2.0).is_err());
+        assert!(TruncatedBeta::new(1.0, 1.0, 0.5, nan).is_err());
+        let te = TruncatedExponential::new(1.0, 1.0, 2.0).expect("valid parameters");
+        assert!(te.ppf(nan).is_err());
+    }
+
+    /// References: mpmath quadrature. Ordinary interval, far tails, a narrow interval.
+    #[test]
+    fn test_truncated_gamma_references() {
+        // shape, rate, lower, upper, x, p, [pdf(x), cdf(x), ppf(p), mean, var]
+        let cases: [(f64, f64, f64, f64, f64, f64, [f64; 5]); 5] = [
+            (
+                2.0,
+                1.0,
+                60.0,
+                65.0,
+                61.0,
+                0.5,
+                [
+                    0.37058106523775077,
+                    0.63068761093889606,
+                    60.697248865001684,
+                    60.979683685025751,
+                    0.84768529002200795,
+                ],
+            ),
+            (
+                2.5,
+                1.0,
+                800.0,
+                f64::INFINITY,
+                801.0,
+                0.5,
+                [
+                    0.36787922624437542,
+                    0.63143143158214649,
+                    800.6944470788341,
+                    801.00187382594005,
+                    1.003746475647464,
+                ],
+            ),
+            (
+                3.0,
+                2.0,
+                1.0,
+                1.0 + 1e-9,
+                1.0 + 4e-10,
+                0.25,
+                [
+                    999999917.25963585,
+                    0.4,
+                    1.00000000025,
+                    1.0000000005,
+                    8.3333347123395737e-20,
+                ],
+            ),
+            (
+                50.0,
+                1.0,
+                1e-3,
+                2e-3,
+                1.9e-3,
+                0.5,
+                [
+                    2024.9908528811488,
+                    0.076952519265989652,
+                    0.0019724643440244913,
+                    0.0019607828349506748,
+                    1.4788284325726573e-9,
+                ],
+            ),
+            (
+                2.0,
+                1.0,
+                0.5,
+                5.0,
+                2.0,
+                0.5,
+                [
+                    0.31134165360640311,
+                    0.57948988417199275,
+                    1.7591150549657844,
+                    1.980657208340277,
+                    1.1373779163357185,
+                ],
+            ),
+        ];
+        for (shape, rate, lower, upper, x, p, [pdf, cdf, ppf, mean, var]) in cases {
+            let tg = TruncatedGamma::new(shape, rate, lower, upper).expect("valid parameters");
+            assert_close(tg.pdf(x), pdf, 1e-12, "pdf");
+            assert_close(tg.cdf(x), cdf, 1e-12, "cdf");
+            assert_close(tg.ppf(p).expect("valid p"), ppf, 1e-13, "ppf");
+            assert_close(tg.mean(), mean, 1e-13, "mean");
+            assert_close(tg.var(), var, 1e-12, "var");
+        }
+    }
+
+    /// Without truncation, all moments are known, also for a density that is infinite at 0
+    #[test]
+    fn test_truncated_gamma_full_support() {
+        for shape in [1e-3, 0.3, 1.0, 7.5, 1e6] {
+            let tg = TruncatedGamma::new(shape, 2.0, 0.0, f64::INFINITY).expect("valid");
+            assert_close(tg.mean(), shape / 2.0, 1e-13, "mean");
+            assert_close(tg.var(), shape / 4.0, 1e-12, "var");
+        }
+        let tg = TruncatedGamma::new(1.0, 2.0, 0.0, f64::INFINITY).expect("valid");
+        assert_close(tg.pdf(0.0), 2.0, 1e-14, "pdf(0)");
+        assert!(tg.cdf(f64::NAN).is_nan() && tg.pdf(f64::NAN).is_nan());
+    }
+
+    /// References: mpmath quadrature
+    #[test]
+    fn test_truncated_beta_references() {
+        // a, b, lower, upper, x, p, [pdf(x), cdf(x), ppf(p), mean, var]
+        let cases: [(f64, f64, f64, f64, f64, f64, [f64; 5]); 3] = [
+            (
+                2.0,
+                5.0,
+                0.1,
+                0.9,
+                0.3,
+                0.5,
+                [
+                    2.4398202511064945,
+                    0.52565260590732541,
+                    0.28961170672505578,
+                    0.31424829348232835,
+                    0.021560409233090481,
+                ],
+            ),
+            (
+                200.0,
+                3.0,
+                0.01,
+                0.02,
+                0.019,
+                0.5,
+                [
+                    0.36965375767267658,
+                    3.5123875268008205e-5,
+                    0.019930791253142051,
+                    0.0199004775069316,
+                    9.8066205888450435e-9,
+                ],
+            ),
+            (
+                3.0,
+                2.0,
+                0.5,
+                0.5 + 1e-10,
+                0.5 + 4e-11,
+                0.25,
+                [
+                    9999999172.3963585,
+                    0.399999999976,
+                    0.500000000025,
+                    0.50000000005,
+                    8.3333347123395737e-22,
+                ],
+            ),
+        ];
+        for (a, b, lower, upper, x, p, [pdf, cdf, ppf, mean, var]) in cases {
+            let tb = TruncatedBeta::new(a, b, lower, upper).expect("valid parameters");
+            assert_close(tb.pdf(x), pdf, 1e-12, "pdf");
+            assert_close(tb.cdf(x), cdf, 1e-12, "cdf");
+            assert_close(tb.ppf(p).expect("valid p"), ppf, 1e-13, "ppf");
+            assert_close(tb.mean(), mean, 1e-13, "mean");
+            assert_close(tb.var(), var, 1e-12, "var");
+        }
+        for (a, b) in [(0.5, 0.25), (1.0, 1.0), (300.0, 0.01)] {
+            let tb = TruncatedBeta::new(a, b, 0.0, 1.0).expect("valid parameters");
+            let (mean, n): (f64, f64) = (a / (a + b), a + b);
+            assert_close(tb.mean(), mean, 1e-13, "mean");
+            assert_close(tb.var(), a * b / (n * n * (n + 1.0)), 1e-12, "var");
         }
     }
 }
