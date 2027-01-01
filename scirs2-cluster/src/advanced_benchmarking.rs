@@ -45,7 +45,9 @@
 //! let benchmark = AdvancedBenchmark::new(config);
 //! let results = benchmark.comprehensive_analysis(&data.view())?;
 //!
-//! create_comprehensive_report(&results, "benchmark_report.html")?;
+//! let directory = tempfile::tempdir()?;
+//! let path = directory.path().join("benchmark_report.html");
+//! create_comprehensive_report(&results, &path.to_string_lossy())?;
 //! # Ok(())
 //! # }
 //! ```

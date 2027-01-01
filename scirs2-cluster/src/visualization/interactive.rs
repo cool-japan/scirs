@@ -494,26 +494,16 @@ impl InteractiveVisualizer {
 
     /// Generate export data for current view
     pub fn export_view_state(&self) -> Result<String> {
-        #[cfg(feature = "serde")]
-        {
-            let export_data = InteractiveViewExport {
-                camera: self.state.camera.clone(),
-                view_mode: self.state.view_mode,
-                cluster_stats: self.cluster_stats.clone(),
-                view_bounds: self.state.view_bounds,
-                current_time: self.state.current_time,
-            };
+        let export_data = InteractiveViewExport {
+            camera: self.state.camera.clone(),
+            view_mode: self.state.view_mode,
+            cluster_stats: self.cluster_stats.clone(),
+            view_bounds: self.state.view_bounds,
+            current_time: self.state.current_time,
+        };
 
-            return serde_json::to_string_pretty(&export_data)
-                .map_err(|e| ClusteringError::ComputationError(format!("Export failed: {}", e)));
-        }
-
-        #[cfg(not(feature = "serde"))]
-        {
-            Err(ClusteringError::ComputationError(
-                "Export requires 'serde' feature".to_string(),
-            ))
-        }
+        serde_json::to_string_pretty(&export_data)
+            .map_err(|e| ClusteringError::ComputationError(format!("Export failed: {}", e)))
     }
 
     /// Calculate cluster statistics

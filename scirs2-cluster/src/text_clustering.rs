@@ -17,8 +17,7 @@ use crate::vq::euclidean_distance;
 use statrs::statistics::Statistics;
 
 /// Text representation types for clustering
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(SerdeSerialize, SerdeDeserialize))]
+#[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize)]
 pub enum TextRepresentation {
     /// Term Frequency-Inverse Document Frequency vectors
     TfIdf {
@@ -51,8 +50,7 @@ pub enum TextRepresentation {
 }
 
 /// Semantic similarity metrics for text clustering
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(SerdeSerialize, SerdeDeserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, SerdeSerialize, SerdeDeserialize)]
 pub enum SemanticSimilarity {
     /// Cosine similarity (most common for text)
     Cosine,
@@ -73,8 +71,7 @@ pub enum SemanticSimilarity {
 }
 
 /// Configuration for semantic text clustering
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(SerdeSerialize, SerdeDeserialize))]
+#[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize)]
 pub struct SemanticClusteringConfig {
     /// Similarity metric to use
     pub similarity_metric: SemanticSimilarity,
@@ -110,8 +107,7 @@ impl Default for SemanticClusteringConfig {
 }
 
 /// Text preprocessing configuration
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(SerdeSerialize, SerdeDeserialize))]
+#[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize)]
 pub struct TextPreprocessing {
     /// Normalize vectors to unit length
     pub normalize_vectors: bool,

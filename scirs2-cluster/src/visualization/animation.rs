@@ -287,25 +287,14 @@ impl IterativeAnimationRecorder {
 
     /// Export animation to JSON format
     pub fn export_to_json(&self) -> Result<String> {
-        #[cfg(feature = "serde")]
-        {
-            let frames = if self.config.interpolate_frames {
-                self.generate_interpolated_frames()
-            } else {
-                self.frames.clone()
-            };
+        let frames = if self.config.interpolate_frames {
+            self.generate_interpolated_frames()
+        } else {
+            self.frames.clone()
+        };
 
-            return serde_json::to_string_pretty(&frames).map_err(|e| {
-                ClusteringError::ComputationError(format!("JSON export failed: {}", e))
-            });
-        }
-
-        #[cfg(not(feature = "serde"))]
-        {
-            Err(ClusteringError::ComputationError(
-                "JSON export requires 'serde' feature".to_string(),
-            ))
-        }
+        serde_json::to_string_pretty(&frames)
+            .map_err(|e| ClusteringError::ComputationError(format!("JSON export failed: {}", e)))
     }
 }
 
@@ -673,6 +662,28 @@ mod tests {
 
         assert_eq!(recorder.get_frames().len(), 1);
         assert_eq!(recorder.get_frames()[0].iteration, 0);
+
+        let json = recorder.export_to_json().expect("export_to_json");
+        let frames: Vec<AnimationFrame> = serde_json::from_str(&json).expect("frames");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].points, data);
+        assert_eq!(frames[0].centroids.as_ref(), Some(&centroids));
+
+        // The same frames written to a file
+        let file = tempfile::NamedTempFile::new().expect("temporary file");
+        let config = crate::visualization::export::ExportConfig {
+            format: crate::visualization::export::ExportFormat::JSON,
+            ..Default::default()
+        };
+        crate::visualization::export::export_animation_to_file(
+            recorder.get_frames(),
+            file.path(),
+            &config,
+        )
+        .expect("export_animation_to_file");
+        let text = std::fs::read_to_string(file.path()).expect("read");
+        let frames: Vec<AnimationFrame> = serde_json::from_str(&text).expect("frames");
+        assert_eq!(frames[0].labels, labels);
     }
 
     #[test]

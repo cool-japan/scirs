@@ -17,10 +17,12 @@
 //!
 //! // Save model with enhanced metadata
 //! let enhanced_model = EnhancedModel::with_auto_metadata(model, "kmeans");
-//! enhanced_model.save_to_file("model.json").expect("Operation failed");
+//! let directory = tempfile::tempdir().expect("Operation failed");
+//! let path = directory.path().join("model.json");
+//! enhanced_model.save_to_file(&path).expect("Operation failed");
 //!
 //! // Load model back
-//! let loaded_model: EnhancedModel<scirs2_cluster::KMeansModel> = EnhancedModel::load_from_file("model.json").expect("Operation failed");
+//! let loaded_model: EnhancedModel<scirs2_cluster::KMeansModel> = EnhancedModel::load_from_file(&path).expect("Operation failed");
 //! ```
 //!
 //! ## Advanced Export with Multiple Formats

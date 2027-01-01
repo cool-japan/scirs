@@ -684,51 +684,14 @@ impl AdvancedVisualizer {
 
     /// Export to JSON format
     fn export_to_json(&self, output: &AdvancedVisualizationOutput, filename: &str) -> Result<()> {
-        {
-            use std::fs::File;
-            use std::io::Write;
+        let export_data = self.create_json_export_data(output);
+        let json_string = serde_json::to_string_pretty(&export_data).map_err(|e| {
+            ClusteringError::InvalidInput(format!("JSON serialization failed: {}", e))
+        })?;
+        std::fs::write(format!("{filename}.json"), json_string)
+            .map_err(|e| ClusteringError::InvalidInput(format!("Failed to write file: {}", e)))?;
 
-            // Create comprehensive JSON export structure
-            let export_data = self.create_json_export_data(output);
-
-            // Serialize to JSON
-            let json_string = serde_json::to_string_pretty(&export_data).map_err(|e| {
-                ClusteringError::InvalidInput(format!("JSON serialization failed: {}", e))
-            })?;
-
-            // Write to file
-            let mut file = File::create(format!("{}.json", filename)).map_err(|e| {
-                ClusteringError::InvalidInput(format!("Failed to create file: {}", e))
-            })?;
-
-            file.write_all(json_string.as_bytes()).map_err(|e| {
-                ClusteringError::InvalidInput(format!("Failed to write file: {}", e))
-            })?;
-
-            println!("✅ Exported Advanced visualization to {filename}.json");
-        }
-
-        #[cfg(not(feature = "serde"))]
-        {
-            println!(
-                "📄 JSON export requires 'serde' feature. Saving basic data to {}.json",
-                filename
-            );
-
-            // Basic text-based export without serde
-            use std::fs::File;
-            use std::io::Write;
-
-            let mut file = File::create(format!("{}.json", filename)).map_err(|e| {
-                ClusteringError::InvalidInput(format!("Failed to create file: {}", e))
-            })?;
-
-            let basic_json = self.create_basic_json_export(output);
-            file.write_all(basic_json.as_bytes()).map_err(|e| {
-                ClusteringError::InvalidInput(format!("Failed to write file: {}", e))
-            })?;
-        }
-
+        println!("✅ Exported Advanced visualization to {filename}.json");
         Ok(())
     }
 
@@ -755,7 +718,6 @@ impl AdvancedVisualizer {
     }
 
     /// Create comprehensive JSON export data
-
     fn create_json_export_data(&self, output: &AdvancedVisualizationOutput) -> serde_json::Value {
         use serde_json::json;
 
@@ -804,44 +766,6 @@ impl AdvancedVisualizer {
                 }
             }
         })
-    }
-
-    /// Create basic JSON export without serde
-    fn create_basic_json_export(&self, output: &AdvancedVisualizationOutput) -> String {
-        format!(
-            r#"{{
-  "advanced_visualization": {{
-    "metadata": {{
-      "export_format": "advanced_basic_v1.0",
-      "quantum_enhanced": true,
-      "neuromorphic_enabled": true
-    }},
-    "cluster_plot": {{
-      "datashape": [{}, {}],
-      "num_clusters": {},
-      "quantum_enhancement": {}
-    }},
-    "quantum_coherence_available": {},
-    "neuromorphic_adaptation_available": {},
-    "ai_selection_available": {},
-    "performance_dashboard": {{
-      "execution_time": {},
-      "memory_usage": {},
-      "ai_iterations": {}
-    }}
-  }}
-}}"#,
-            output.cluster_plot.data.nrows(),
-            output.cluster_plot.data.ncols(),
-            output.cluster_plot.centroids.nrows(),
-            output.cluster_plot.quantum_enhancement,
-            output.quantum_plot.is_some(),
-            output.neuromorphic_plot.is_some(),
-            output.ai_selection_plot.is_some(),
-            output.performance_dashboard.execution_time,
-            output.performance_dashboard.memory_usage,
-            output.performance_dashboard.ai_iterations
-        )
     }
 
     /// Generate interactive HTML visualization
