@@ -20,8 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n📊 Example 1: Basic Ellipsoidal Harmonics");
     println!("-----------------------------------------");
 
-    let h2 = 0.1; // Parameter related to ellipsoid's eccentricity
-    let k2 = 0.05; // Parameter related to coordinate system
+    let h2 = 0.05; // Square of the smaller semi-focal distance
+    let k2 = 0.1; // Square of the larger semi-focal distance, k² > h²
     let n = 2; // Degree parameter
     let p = 1; // Order parameter
     let s = 1.5; // Coordinate parameter
@@ -84,8 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n📊 Example 6: Complex Ellipsoidal Harmonics");
     println!("------------------------------------------");
 
-    let h2_complex = Complex64::new(0.1, 0.02);
-    let k2_complex = Complex64::new(0.05, 0.01);
+    let h2_complex = Complex64::new(0.05, 0.01);
+    let k2_complex = Complex64::new(0.1, 0.02);
     let z_complex = Complex64::new(1.5, 0.5);
 
     let complex_harm = ellip_harm_complex(h2_complex, k2_complex, n, p, z_complex)?;
@@ -105,15 +105,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n📊 Example 7: Spherical Harmonics Limit");
     println!("--------------------------------------");
 
-    // When h² = k² = 0, ellipsoidal harmonics should reduce to spherical harmonics
-    let h2_spherical = 0.0;
-    let k2_spherical = 0.0;
-    let s_spherical = 1.0; // This corresponds to cos(θ) = 1, or θ = 0
+    // As h² and k² go to 0, E_n^p(s) goes to s^n
+    let h2_spherical = 1e-10;
+    let k2_spherical = 2e-10;
+    let s_spherical = 1.5;
 
-    let ellip_spherical = ellip_harm(h2_spherical, k2_spherical, n, 0, s_spherical)?;
+    let ellip_spherical = ellip_harm(h2_spherical, k2_spherical, n, p, s_spherical)?;
     println!(
-        "Ellipsoidal harmonic (spherical limit): E_{}^0({:.1}) = {:.6}",
-        n, s_spherical, ellip_spherical
+        "Ellipsoidal harmonic (spherical limit): E_{}^{}({:.1}) = {:.6}",
+        n, p, s_spherical, ellip_spherical
     );
 
     // Example 8: Physical interpretation
@@ -127,10 +127,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("• Tidal effects");
 
     println!("\nParameters:");
-    println!("• h² = {:.2} - Related to ellipsoid's eccentricity", h2);
-    println!("• k² = {:.2} - Related to coordinate system", k2);
+    println!(
+        "• h² = {:.2} - Square of the smaller semi-focal distance",
+        h2
+    );
+    println!(
+        "• k² = {:.2} - Square of the larger semi-focal distance",
+        k2
+    );
     println!("• n = {} - Degree (controls spatial frequency)", n);
-    println!("• p = {} - Order (controls azimuthal dependence)", p);
+    println!(
+        "• p = {} - Order (1 to 2n + 1, over the four Lamé classes)",
+        p
+    );
 
     // Example 9: Geodetic applications
     println!("\n🛰️ Example 9: Geodetic Applications");
@@ -138,8 +147,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Computing harmonics for different degrees and orders:");
     for degree in 0..=3 {
-        for order in 0..=degree {
-            let harm_val = ellip_harm(0.1, 0.05, degree, order, 2.0)?;
+        for order in 1..=2 * degree + 1 {
+            let harm_val = ellip_harm(0.05, 0.1, degree, order, 2.0)?;
             println!("E_{}^{} = {:8.4}", degree, order, harm_val);
         }
     }

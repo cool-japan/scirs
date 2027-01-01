@@ -87,6 +87,9 @@ fn evaluate(name: &str, a: &[f64]) -> Option<Vec<f64>> {
         "bdtrin" => one(bdtrin(a[0], a[1], a[2])),
         "bdtrik" => one(bdtrik(a[0], a[1], a[2])),
         "betaincinv" => one(betaincinv(a[0], a[1], a[2])),
+        "ellip_harm" => one(ellip_harm(a[0], a[1], a[2] as usize, a[3] as usize, a[4])),
+        "ellip_harm_2" => one(ellip_harm_2(a[0], a[1], a[2] as usize, a[3] as usize, a[4])),
+        "ellip_normal" => one(ellip_normal(a[0], a[1], a[2] as usize, a[3] as usize)),
         _ => return None,
     })
 }
@@ -171,4 +174,9 @@ fn wright_bessel_function() {
 #[test]
 fn inverses_of_the_incomplete_beta_function() {
     check(include_str!("data/reference_grid/inverses.txt"));
+}
+
+#[test]
+fn ellipsoidal_harmonics() {
+    check(include_str!("data/reference_grid/ellharm.txt"));
 }
