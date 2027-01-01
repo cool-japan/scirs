@@ -4,11 +4,11 @@
 //! for real-valued data and its inverse (IRFFT).
 
 use crate::error::{FFTError, FFTResult};
-use crate::fft::{fft, ifft};
-use scirs2_core::ndarray::{s, Array, Array2, ArrayView, ArrayView2, IxDyn};
+use crate::fft::fft;
+use crate::hermitian_core::{to_complex, to_real, Plan, Sign};
+use scirs2_core::ndarray::{Array, Array2, ArrayView, ArrayView1, ArrayView2, Ix2, IxDyn};
 use scirs2_core::numeric::Complex64;
-use scirs2_core::numeric::{NumCast, Zero};
-use std::f64::consts::PI;
+use scirs2_core::numeric::NumCast;
 use std::fmt::Debug;
 
 /// Compute the 1-dimensional discrete Fourier Transform for real input.
@@ -96,65 +96,17 @@ pub fn irfft<T>(x: &[T], n: Option<usize>) -> FFTResult<Vec<f64>>
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // Convert input to complex
-    let complex_input: Vec<Complex64> = x
-        .iter()
-        .map(|&val| -> FFTResult<Complex64> {
-            // For Complex input
-            if let Some(c) = try_as_complex(val) {
-                return Ok(c);
-            }
-
-            // For real input
-            let val_f64 = NumCast::from(val)
-                .ok_or_else(|| FFTError::ValueError(format!("Could not convert {val:?} to f64")))?;
-            Ok(Complex64::new(val_f64, 0.0))
-        })
-        .collect::<FFTResult<Vec<_>>>()?;
-
-    let input_len = complex_input.len();
-
-    // Determine the output length
-    let n_output = n.unwrap_or_else(|| {
-        // If n is not provided, infer from input length using n_out = 2 * (n_in - 1)
-        2 * (input_len - 1)
-    });
-
-    // Reconstruct the full spectrum by using Hermitian symmetry
-    let mut full_spectrum = Vec::with_capacity(n_output);
-
-    // Copy the input values
-    full_spectrum.extend_from_slice(&complex_input);
-
-    // If we need more values, use Hermitian symmetry to reconstruct them
-    if n_output > input_len {
-        // For rfft output, we have n//2 + 1 values
-        // To reconstruct the full spectrum, we need to add the conjugate values
-        // in reverse order (excluding DC and Nyquist if present)
-        let start_idx = if n_output.is_multiple_of(2) {
-            input_len - 1
-        } else {
-            input_len
-        };
-
-        for i in (1..start_idx).rev() {
-            if full_spectrum.len() >= n_output {
-                break;
-            }
-            full_spectrum.push(complex_input[i].conj());
-        }
-
-        // If we still need more values (shouldn't happen with proper rfft output), pad with zeros
-        full_spectrum.resize(n_output, Complex64::zero());
-    }
-
-    // Compute the inverse FFT
-    let complex_output = ifft(&full_spectrum, Some(n_output))?;
-
-    // Extract real parts for the output
-    let result: Vec<f64> = complex_output.iter().map(|c| c.re).collect();
-
-    Ok(result)
+    let plan = Plan::new(
+        &[x.len()],
+        n.as_ref().map(std::slice::from_ref),
+        None,
+        |half| 2 * half.saturating_sub(1),
+    )?;
+    let y = to_complex(&ArrayView1::from(x).into_dyn())?;
+    Ok(plan
+        .real(y, Sign::Plus, plan.inverse_scale(None)?)?
+        .into_raw_vec_and_offset()
+        .0)
 }
 
 /// Compute the 2-dimensional discrete Fourier Transform for real input.
@@ -193,24 +145,24 @@ where
 pub fn rfft2<T>(
     x: &ArrayView2<T>,
     shape: Option<(usize, usize)>,
-    _axes: Option<(usize, usize)>,
-    _norm: Option<&str>,
+    axes: Option<(usize, usize)>,
+    norm: Option<&str>,
 ) -> FFTResult<Array2<Complex64>>
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    let (n_rows, n_cols) = x.dim();
-    let (_n_rows_out, n_cols_out) = shape.unwrap_or((n_rows, n_cols));
-
-    // Compute full 2D FFT
-    let full_fft = crate::fft::fft2(&x.to_owned(), shape, None, None)?;
-
-    // For real input, exploit Hermitian symmetry along the last axis.
-    // We only need the first n_cols//2 + 1 columns (following SciPy convention).
-    let n_cols_result = n_cols_out / 2 + 1;
-    let result = full_fft.slice(s![.., 0..n_cols_result]).to_owned();
-
-    Ok(result)
+    let shape = shape.map(|(r, c)| [r, c]);
+    let axes = axes.map(|(a, b)| [a, b]);
+    let plan = Plan::new(
+        x.shape(),
+        shape.as_ref().map(|s| &s[..]),
+        axes.as_ref().map(|a| &a[..]),
+        |n| n,
+    )?;
+    let y = to_real(&x.view().into_dyn())?;
+    plan.half_spectrum(y, plan.forward_scale(norm)?)?
+        .into_dimensionality::<Ix2>()
+        .map_err(|e| FFTError::DimensionError(e.to_string()))
 }
 
 /// Compute the inverse of the 2-dimensional discrete Fourier Transform for real input.
@@ -255,65 +207,24 @@ where
 pub fn irfft2<T>(
     x: &ArrayView2<T>,
     shape: Option<(usize, usize)>,
-    _axes: Option<(usize, usize)>,
-    _norm: Option<&str>,
+    axes: Option<(usize, usize)>,
+    norm: Option<&str>,
 ) -> FFTResult<Array2<f64>>
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    let (n_rows, n_cols) = x.dim();
-
-    // Determine the output shape.
-    // Following SciPy convention: the last axis was truncated by rfft2.
-    // If shape is given, use it. Otherwise infer: rows stay same, cols = 2*(n_cols-1).
-    let (n_rows_out, n_cols_out) = shape.unwrap_or_else(|| (n_rows, 2 * (n_cols - 1)));
-
-    // Reconstruct the full spectrum along the last axis using Hermitian symmetry.
-    // Input has n_cols columns (= n_cols_out/2 + 1 from rfft2).
-    // We need n_cols_out columns total.
-    let mut full_spectrum = Array2::zeros((n_rows_out, n_cols_out));
-
-    // Convert input to Complex64 and copy known values
-    for i in 0..n_rows.min(n_rows_out) {
-        for j in 0..n_cols.min(n_cols_out) {
-            let val = if let Some(c) = try_as_complex(x[[i, j]]) {
-                c
-            } else {
-                let element = x[[i, j]];
-                let val_f64: f64 = NumCast::from(element).ok_or_else(|| {
-                    FFTError::ValueError(format!("Could not convert {element:?} to f64"))
-                })?;
-                Complex64::new(val_f64, 0.0)
-            };
-
-            full_spectrum[[i, j]] = val;
-        }
-    }
-
-    // Fill remaining columns using Hermitian symmetry along the last axis:
-    // For real input: F[i, n_cols_out - j] = conj(F[i, j])
-    for i in 0..n_rows_out {
-        for j in n_cols..n_cols_out {
-            let sym_j = n_cols_out - j;
-            if sym_j < n_cols {
-                full_spectrum[[i, j]] = full_spectrum[[i, sym_j]].conj();
-            }
-        }
-    }
-
-    // Compute inverse 2D FFT on the reconstructed full spectrum
-    let complex_output = crate::fft::ifft2(
-        &full_spectrum.to_owned(),
-        Some((n_rows_out, n_cols_out)),
-        None,
-        None,
+    let shape = shape.map(|(r, c)| [r, c]);
+    let axes = axes.map(|(a, b)| [a, b]);
+    let plan = Plan::new(
+        x.shape(),
+        shape.as_ref().map(|s| &s[..]),
+        axes.as_ref().map(|a| &a[..]),
+        |half| 2 * half.saturating_sub(1),
     )?;
-
-    // Extract real parts for the output
-    let result =
-        Array2::from_shape_fn((n_rows_out, n_cols_out), |(i, j)| complex_output[[i, j]].re);
-
-    Ok(result)
+    let y = to_complex(&x.view().into_dyn())?;
+    plan.real(y, Sign::Plus, plan.inverse_scale(norm)?)?
+        .into_dimensionality::<Ix2>()
+        .map_err(|e| FFTError::DimensionError(e.to_string()))
 }
 
 /// Compute the N-dimensional discrete Fourier Transform for real input.
@@ -437,54 +348,14 @@ pub fn rfftn<T>(
     shape: Option<Vec<usize>>,
     axes: Option<Vec<usize>>,
     norm: Option<&str>,
-    overwrite_x: Option<bool>,
-    workers: Option<usize>,
+    _overwrite_x: Option<bool>,
+    _workers: Option<usize>,
 ) -> FFTResult<Array<Complex64, IxDyn>>
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // Delegate to fftn, but reshape the result for real input
-    let full_result = crate::fft::fftn(
-        &x.to_owned(),
-        shape.clone(),
-        axes.clone(),
-        norm,
-        overwrite_x,
-        workers,
-    )?;
-
-    // Determine which axes to transform
-    let n_dims = x.ndim();
-    let axes_to_transform = axes.unwrap_or_else(|| (0..n_dims).collect());
-
-    // For a real input, the output shape is modified only along the last transformed axis
-    // (following SciPy's behavior)
-    let last_axis = if let Some(last) = axes_to_transform.last() {
-        *last
-    } else {
-        // If no axes specified, use the last dimension by default
-        n_dims - 1
-    };
-
-    let mut outshape = full_result.shape().to_vec();
-
-    if shape.is_none() {
-        // Only modify shape if not explicitly provided
-        outshape[last_axis] = outshape[last_axis] / 2 + 1;
-    }
-
-    // Get slice of the array with half size in the last transformed dimension
-    let result = full_result
-        .slice_each_axis(|ax| {
-            if ax.axis.index() == last_axis {
-                scirs2_core::ndarray::Slice::new(0, Some(outshape[last_axis] as isize), 1)
-            } else {
-                scirs2_core::ndarray::Slice::new(0, None, 1)
-            }
-        })
-        .to_owned();
-
-    Ok(result)
+    let plan = Plan::new(x.shape(), shape.as_deref(), axes.as_deref(), |n| n)?;
+    plan.half_spectrum(to_real(x)?, plan.forward_scale(norm)?)
 }
 
 /// Compute the inverse of the N-dimensional discrete Fourier Transform for real input.
@@ -587,296 +458,16 @@ pub fn irfftn<T>(
     shape: Option<Vec<usize>>,
     axes: Option<Vec<usize>>,
     norm: Option<&str>,
-    overwrite_x: Option<bool>,
-    workers: Option<usize>,
+    _overwrite_x: Option<bool>,
+    _workers: Option<usize>,
 ) -> FFTResult<Array<f64, IxDyn>>
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // Ignore unused parameters for now
-    let _overwrite_x = overwrite_x.unwrap_or(false);
-
-    let xshape = x.shape().to_vec();
-    let n_dims = x.ndim();
-
-    // Determine which axes to transform
-    let axes_to_transform = match axes {
-        Some(ax) => {
-            // Validate axes
-            for &axis in &ax {
-                if axis >= n_dims {
-                    return Err(FFTError::DimensionError(format!(
-                        "Axis {axis} is out of bounds for array of dimension {n_dims}"
-                    )));
-                }
-            }
-            ax
-        }
-        None => (0..n_dims).collect(),
-    };
-
-    // Determine output shape
-    let outshape = match shape {
-        Some(sh) => {
-            // Check that shape and axes have compatible lengths
-            if sh.len() != axes_to_transform.len()
-                && !axes_to_transform.is_empty()
-                && sh.len() != n_dims
-            {
-                return Err(FFTError::DimensionError(format!(
-                    "Shape must have the same number of dimensions as input or match the length of axes, got {} expected {} or {}",
-                    sh.len(),
-                    n_dims,
-                    axes_to_transform.len()
-                )));
-            }
-
-            if sh.len() == n_dims {
-                // If shape has the same length as input dimensions, use it directly
-                sh
-            } else if sh.len() == axes_to_transform.len() {
-                // If shape matches length of axes, apply each shape to the corresponding axis
-                let mut newshape = xshape.clone();
-                for (i, &axis) in axes_to_transform.iter().enumerate() {
-                    newshape[axis] = sh[i];
-                }
-                newshape
-            } else {
-                // This should not happen due to the earlier check
-                return Err(FFTError::DimensionError(
-                    "Shape has invalid dimensions".to_string(),
-                ));
-            }
-        }
-        None => {
-            // If shape is not provided, infer output shape
-            let mut inferredshape = xshape.clone();
-            // Get the last axis to transform (SciPy applies real FFT to the last axis)
-            let last_axis = if let Some(last) = axes_to_transform.last() {
-                *last
-            } else {
-                // If no axes specified, use the last dimension
-                n_dims - 1
-            };
-
-            // For the last transformed axis, the output size is 2 * (input_size - 1)
-            inferredshape[last_axis] = 2 * (inferredshape[last_axis] - 1);
-
-            inferredshape
-        }
-    };
-
-    // Reconstruct the full spectrum by using Hermitian symmetry
-    // This is complex for arbitrary N-D arrays, so we'll delegate to a specialized function
-    let full_spectrum = reconstruct_hermitian_symmetry(x, &outshape, axes_to_transform.as_slice())?;
-
-    // Compute the inverse FFT
-    let complex_output = crate::fft::ifftn(
-        &full_spectrum.to_owned(),
-        Some(outshape.clone()),
-        Some(axes_to_transform.clone()),
-        norm,
-        Some(_overwrite_x), // Pass through the overwrite flag
-        workers,
-    )?;
-
-    // Extract real parts for the output
-    let result = Array::from_shape_fn(IxDyn(&outshape), |idx| complex_output[idx].re);
-
-    Ok(result)
-}
-
-/// Helper function to reconstruct Hermitian symmetry for N-dimensional arrays.
-///
-/// For a real input array, its FFT has Hermitian symmetry:
-/// F[k] = F[-k]* (conjugate symmetry)
-///
-/// This function reconstructs the full spectrum from the non-redundant portion.
-#[allow(dead_code)]
-fn reconstruct_hermitian_symmetry<T>(
-    x: &ArrayView<T, IxDyn>,
-    outshape: &[usize],
-    axes: &[usize],
-) -> FFTResult<Array<Complex64, IxDyn>>
-where
-    T: NumCast + Copy + Debug + 'static,
-{
-    // Convert input to complex array with the output shape
-    let mut result = Array::from_shape_fn(IxDyn(outshape), |_| Complex64::zero());
-
-    // Copy the known values from input
-    let mut input_idx = vec![0; outshape.len()];
-    let xshape = x.shape();
-
-    // For simplicity, we'll use a recursive approach to iterate through the input array
-    fn fill_known_values<T>(
-        x: &ArrayView<T, IxDyn>,
-        result: &mut Array<Complex64, IxDyn>,
-        curr_idx: &mut Vec<usize>,
-        dim: usize,
-        xshape: &[usize],
-    ) -> FFTResult<()>
-    where
-        T: NumCast + Copy + Debug + 'static,
-    {
-        if dim == curr_idx.len() {
-            // Base case: we have a complete index
-            let mut in_bounds = true;
-            for (i, &_idx) in curr_idx.iter().enumerate() {
-                if _idx >= xshape[i] {
-                    in_bounds = false;
-                    break;
-                }
-            }
-
-            if in_bounds {
-                let val = if let Some(c) = try_as_complex(x[IxDyn(curr_idx)]) {
-                    c
-                } else {
-                    let val_f64 = NumCast::from(x[IxDyn(curr_idx)]).ok_or_else(|| {
-                        FFTError::ValueError(format!(
-                            "Could not convert {:?} to f64",
-                            x[IxDyn(curr_idx)]
-                        ))
-                    })?;
-                    Complex64::new(val_f64, 0.0)
-                };
-
-                result[IxDyn(curr_idx)] = val;
-            }
-
-            return Ok(());
-        }
-
-        // Recursive case: iterate through the current dimension
-        for i in 0..xshape[dim] {
-            curr_idx[dim] = i;
-            fill_known_values(x, result, curr_idx, dim + 1, xshape)?;
-        }
-
-        Ok(())
-    }
-
-    // Fill known values
-    fill_known_values(x, &mut result, &mut input_idx, 0, xshape)?;
-
-    // Now fill in the remaining values using Hermitian symmetry
-    // Get the primary transform axis (first one in the axes list)
-    let _first_axis = axes[0];
-
-    // We need to compute the indices that need to be filled using Hermitian symmetry
-    // We'll use a tracking set to avoid processing the same index multiple times
-    let mut processed = std::collections::HashSet::new();
-
-    // First, mark all indices we've already processed
-    let mut idx = vec![0; outshape.len()];
-
-    // Recursive function to mark indices as processed
-    fn mark_processed(
-        idx: &mut Vec<usize>,
-        dim: usize,
-        _shape: &[usize],
-        xshape: &[usize],
-        processed: &mut std::collections::HashSet<Vec<usize>>,
-    ) {
-        if dim == idx.len() {
-            // Base case: we have a complete index
-            let mut in_bounds = true;
-            for (i, &index) in idx.iter().enumerate() {
-                if index >= xshape[i] {
-                    in_bounds = false;
-                    break;
-                }
-            }
-
-            if in_bounds {
-                processed.insert(idx.clone());
-            }
-
-            return;
-        }
-
-        // Recursive case: iterate through the current dimension
-        for i in 0..xshape[dim] {
-            idx[dim] = i;
-            mark_processed(idx, dim + 1, _shape, xshape, processed);
-        }
-    }
-
-    // Mark all known indices as processed
-    mark_processed(&mut idx, 0, outshape, xshape, &mut processed);
-
-    // Helper function to reflect an index along specified axes
-    fn reflect_index(idx: &[usize], shape: &[usize], axes: &[usize]) -> Vec<usize> {
-        let mut reflected = idx.to_vec();
-
-        for &axis in axes {
-            // Skip 0 frequency component and Nyquist frequency (if present)
-            if idx[axis] == 0 || (shape[axis].is_multiple_of(2) && idx[axis] == shape[axis] / 2) {
-                continue;
-            }
-
-            // Reflect along this axis
-            reflected[axis] = shape[axis] - idx[axis];
-            if reflected[axis] == shape[axis] {
-                reflected[axis] = 0;
-            }
-        }
-
-        reflected
-    }
-
-    // Now go through every possible index in the output array
-    let mut done = false;
-    idx.fill(0);
-
-    while !done {
-        // If this index has not been processed yet
-        if !processed.contains(&idx) {
-            // Find its conjugate symmetric counterpart by reflecting through all axes
-            let reflected = reflect_index(&idx, outshape, axes);
-
-            // If the reflected index has been processed, we can compute this one
-            if processed.contains(&reflected) {
-                // Apply conjugate symmetry: F[k] = F[-k]*
-                result[IxDyn(&idx)] = result[IxDyn(&reflected)].conj();
-
-                // Mark this index as processed
-                processed.insert(idx.clone());
-            }
-        }
-
-        // Move to the next index
-        for d in (0..outshape.len()).rev() {
-            idx[d] += 1;
-            if idx[d] < outshape[d] {
-                break;
-            }
-            idx[d] = 0;
-            if d == 0 {
-                done = true;
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Helper function to attempt conversion to Complex64.
-#[allow(dead_code)]
-fn try_as_complex<T: Copy + Debug + 'static>(val: T) -> Option<Complex64> {
-    // Attempt to cast the value to a complex number directly
-    // This should work for types like Complex64 or Complex32
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Complex64>() {
-        // This is a bit of a hack, but it should work for the common case
-        // We're trying to cast T to Complex64 if they are the same type
-        unsafe {
-            let ptr = &val as *const T as *const Complex64;
-            return Some(*ptr);
-        }
-    }
-
-    None
+    let plan = Plan::new(x.shape(), shape.as_deref(), axes.as_deref(), |half| {
+        2 * half.saturating_sub(1)
+    })?;
+    plan.real(to_complex(x)?, Sign::Plus, plan.inverse_scale(norm)?)
 }
 
 #[cfg(test)]
@@ -884,6 +475,7 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use scirs2_core::ndarray::arr2;
+    use std::f64::consts::PI;
 
     #[test]
     fn test_rfft_and_irfft() {

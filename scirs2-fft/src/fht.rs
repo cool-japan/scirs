@@ -1,35 +1,44 @@
 //! Fast Hankel Transform (FHT) module
 //!
-//! This module implements the Fast Hankel Transform using the FFTLog algorithm,
-//! similar to SciPy's implementation.
+//! The FFTLog algorithm for logarithmically spaced, periodic sequences:
+//! J. D. Talman, "Numerical Fourier and Bessel transforms in logarithmic
+//! variables", J. Comput. Phys. 29 (1978) 35-48; A. J. S. Hamilton,
+//! "Uncorrelated modes of the non-linear power spectrum", Mon. Not. R. Astron.
+//! Soc. 312 (2000) 257-284, appendix B. The conventions are those of SciPy.
 
 use crate::error::{FFTError, FFTResult};
-use std::f64::consts::PI;
+use crate::rfft::{irfft, rfft};
+use scirs2_core::numeric::Complex64;
+use std::f64::consts::{LN_2, PI, TAU};
 
-// Import Vec-compatible SIMD helper functions
-use scirs2_core::simd_ops::{
-    simd_add_f32_ultra_vec, simd_cos_f32_ultra_vec, simd_div_f32_ultra_vec, simd_exp_f32_ultra_vec,
-    simd_fma_f32_ultra_vec, simd_mul_f32_ultra_vec, simd_pow_f32_ultra_vec, simd_sin_f32_ultra_vec,
-    simd_sub_f32_ultra_vec, PlatformCapabilities, SimdUnifiedOps,
-};
-
-/// Fast Hankel Transform using FFTLog algorithm
+/// Fast Hankel Transform using the FFTLog algorithm
 ///
-/// Computes the discrete Hankel transform of a logarithmically spaced periodic
-/// sequence. This is the FFTLog algorithm by Hamilton (2000).
+/// Computes the discrete form of `A(k) = ∫ a(r) J_mu(k r) k dr`
+/// for `a` at the points `r_j = r_c exp((j - j_c) dln)`, `j_c = (n-1)/2`, and
+/// returns `A` at `k_j = k_c exp((j - j_c) dln)`, where `k_c r_c =
+/// exp(offset)`. With `r_c = 1` these are `fht_sample_points(n, dln, 0.0)` and
+/// `fht_sample_points(n, dln, offset)`.
 ///
 /// # Arguments
 ///
 /// * `a` - Real input array, logarithmically spaced
 /// * `dln` - Uniform logarithmic spacing of the input array
 /// * `mu` - Order of the Bessel function
-/// * `offset` - Offset of the uniform logarithmic spacing (default 0.0)
-/// * `bias` - Index of the power law bias (default 0.0)
+/// * `offset` - Logarithm of the product of the central points (default 0.0);
+///   see [`fhtoffset`]
+/// * `bias` - Index of the power law bias (default 0.0): `a(r) r^-bias` is what
+///   is continued periodically. This changes errors at the ends, not the
+///   transform that is approximated.
 ///
 /// # Returns
 ///
 /// The transformed output array
-#[allow(dead_code)]
+///
+/// # Errors
+///
+/// For an empty input, for parameters that are not finite, and if the
+/// transform is singular: the mean of a periodic sequence has no Hankel
+/// transform if `mu + 1 + bias` is 0, -2, -4, ...
 pub fn fht(
     a: &[f64],
     dln: f64,
@@ -37,52 +46,37 @@ pub fn fht(
     offset: Option<f64>,
     bias: Option<f64>,
 ) -> FFTResult<Vec<f64>> {
-    let n = a.len();
-    if n == 0 {
-        return Err(FFTError::ValueError(
-            "Input array cannot be empty".to_string(),
-        ));
-    }
-
-    let offset = offset.unwrap_or(0.0);
-    let bias = bias.unwrap_or(0.0);
-
-    // Calculate the FFTLog coefficients
-    let coeffs = fht_coefficients(n, dln, mu, offset, bias)?;
-
-    // Multiply input by coefficients
-    let modified_input: Vec<f64> = a
-        .iter()
-        .zip(coeffs.iter())
-        .map(|(&ai, &ci)| ai * ci)
-        .collect();
-
-    // Apply FFT (we need the full FFT, not just real FFT)
-    let spectrum = crate::fft(&modified_input, None)?;
-
-    // Extract the appropriate part for the result
-    let result: Vec<f64> = spectrum.iter().map(|c| c.re).take(n).collect();
-
-    Ok(result)
+    transform(
+        a,
+        dln,
+        mu,
+        offset.unwrap_or(0.0),
+        bias.unwrap_or(0.0),
+        false,
+    )
 }
 
 /// Inverse Fast Hankel Transform
 ///
-/// Computes the inverse discrete Hankel transform of a logarithmically spaced
-/// periodic sequence.
+/// Gives back the input of [`fht`] with the same parameters. For an even
+/// length this needs an `offset` from [`fhtoffset`]: otherwise `fht` drops a
+/// part of the highest frequency, which then returns changed.
 ///
 /// # Arguments
 ///
-/// * `A` - Real input array, logarithmically spaced Hankel transform
+/// * `a` - Real input array, logarithmically spaced Hankel transform
 /// * `dln` - Uniform logarithmic spacing
-/// * `mu` - Order of the Bessel function  
-/// * `offset` - Offset of the uniform logarithmic spacing (default 0.0)
+/// * `mu` - Order of the Bessel function
+/// * `offset` - Logarithm of the product of the central points (default 0.0)
 /// * `bias` - Index of the power law bias (default 0.0)
 ///
 /// # Returns
 ///
 /// The inverse transformed output array
-#[allow(dead_code)]
+///
+/// # Errors
+///
+/// As [`fht`]; the inverse is singular if `mu + 1 - bias` is 0, -2, -4, ...
 pub fn ifht(
     a: &[f64],
     dln: f64,
@@ -90,113 +84,178 @@ pub fn ifht(
     offset: Option<f64>,
     bias: Option<f64>,
 ) -> FFTResult<Vec<f64>> {
-    // For orthogonal transforms, the inverse is similar with adjusted parameters
-    let bias_inv = -bias.unwrap_or(0.0);
-    fht(a, dln, mu, offset, Some(bias_inv))
+    transform(a, dln, mu, offset.unwrap_or(0.0), bias.unwrap_or(0.0), true)
 }
 
-/// Calculate optimal offset for the FFTLog method
+/// Optimal offset for the FFTLog method
 ///
-/// For periodic signals ('periodic' boundary), the optimal offset is zero.
-/// Otherwise, you should use the optimal offset to obtain accurate Hankel transforms.
+/// Returns the offset closest to `initial` for which the coefficient of the
+/// highest frequency is real (the "low-ringing" condition of Hamilton).
 ///
 /// # Arguments
 ///
 /// * `dln` - Uniform logarithmic spacing
 /// * `mu` - Order of the Bessel function
-/// * `initial` - Initial guess for the offset (default 0.0)  
+/// * `initial` - Initial guess for the offset (default 0.0)
 /// * `bias` - Index of the power law bias (default 0.0)
 ///
 /// # Returns
 ///
 /// The optimal logarithmic offset
-#[allow(dead_code)]
-pub fn fhtoffset(_dln: f64, _mu: f64, initial: Option<f64>, bias: Option<f64>) -> FFTResult<f64> {
-    let bias = bias.unwrap_or(0.0);
-    let initial = initial.unwrap_or(0.0);
-
-    // For the simple case without optimization
-    if bias == 0.0 {
-        Ok(0.0)
-    } else {
-        // In practice, finding the optimal offset requires solving
-        // a transcendental equation. For now, return a simple approximation.
-        Ok(initial)
-    }
+pub fn fhtoffset(dln: f64, mu: f64, initial: Option<f64>, bias: Option<f64>) -> FFTResult<f64> {
+    let (initial, bias) = (initial.unwrap_or(0.0), bias.unwrap_or(0.0));
+    check(dln, &[mu, initial, bias])?;
+    let y = PI / (2.0 * dln);
+    let phase = ln_gamma(Complex64::new((mu + 1.0 + bias) / 2.0, y)).im
+        + ln_gamma(Complex64::new((mu + 1.0 - bias) / 2.0, y)).im;
+    let turns = (LN_2 - initial) / dln + phase / PI;
+    Ok(initial + (turns - turns.round()) * dln)
 }
 
-/// Compute the FFTLog coefficients
-#[allow(dead_code)]
-fn fht_coefficients(n: usize, dln: f64, mu: f64, offset: f64, bias: f64) -> FFTResult<Vec<f64>> {
-    let mut coeffs = vec![0.0; n];
+fn check(dln: f64, others: &[f64]) -> FFTResult<()> {
+    if dln == 0.0 || !dln.is_finite() || others.iter().any(|v| !v.is_finite()) {
+        return Err(FFTError::ValueError(format!(
+            "The parameters of a Hankel transform must be finite and dln not zero, got dln = \
+             {dln} and {others:?}"
+        )));
+    }
+    Ok(())
+}
 
-    // Calculate the coefficients using the analytical formula
-    for (i, coeff) in coeffs.iter_mut().enumerate() {
-        let m = i as f64 - n as f64 / 2.0;
-        let k = 2.0 * PI * m / (n as f64 * dln);
-
-        // Basic coefficient without bias
-        let basic_coeff = k.powf(mu) * (-(k * k) / 4.0).exp();
-
-        // Apply bias correction if needed
-        let biased_coeff = if bias != 0.0 {
-            basic_coeff * (1.0 + bias * k * k).powf(-bias / 2.0)
+fn transform(
+    a: &[f64],
+    dln: f64,
+    mu: f64,
+    offset: f64,
+    bias: f64,
+    inverse: bool,
+) -> FFTResult<Vec<f64>> {
+    let n = a.len();
+    if n == 0 {
+        return Err(FFTError::ValueError(
+            "Input array cannot be empty".to_string(),
+        ));
+    }
+    check(dln, &[mu, offset, bias])?;
+    let center = (n as f64 - 1.0) / 2.0;
+    // The input side has the power law around r_c, the output side the one
+    // around k_c, which includes the offset.
+    let weight = |j: usize, shift: f64| {
+        if bias == 0.0 {
+            1.0
         } else {
-            basic_coeff
-        };
+            (bias * ((j as f64 - center) * dln + shift)).exp()
+        }
+    };
 
-        // Apply phase offset
-        let phase = offset * k;
-        *coeff = biased_coeff * phase.cos();
+    // The product of r and k is constant for a j that runs backwards in one
+    // of them: the result of the convolution comes out reversed.
+    let mut x: Vec<f64> = if inverse {
+        (0..n).rev().map(|j| a[j] * weight(j, offset)).collect()
+    } else {
+        (0..n).map(|j| a[j] / weight(j, 0.0)).collect()
+    };
+    let mut spectrum = rfft(&x, Some(n))?;
+    for (m, value) in spectrum.iter_mut().enumerate() {
+        let mut u = coefficient(m, n, dln, mu, offset, bias)?;
+        if 2 * m == n {
+            u.im = 0.0;
+        }
+        if inverse {
+            if u.norm_sqr() == 0.0 {
+                return Err(FFTError::ValueError(format!(
+                    "The inverse Hankel transform is singular for mu = {mu}, bias = {bias}"
+                )));
+            }
+            *value /= u;
+        } else {
+            *value *= u;
+        }
     }
-
-    Ok(coeffs)
+    x = irfft(&spectrum, Some(n))?;
+    Ok(if inverse {
+        (0..n).map(|j| x[j] * weight(j, 0.0)).collect()
+    } else {
+        (0..n).map(|j| x[n - 1 - j] / weight(j, offset)).collect()
+    })
 }
 
-/// Compute the discrete Hankel transform sample points
-///
-/// This function computes the sample points for the discrete Hankel transform
-/// when the input array is logarithmically spaced.
+/// `exp(-2πim/(n dln) offset) U(bias + 2πim/(n dln))`, where `U(x) = 2^x
+/// Γ((mu+1+x)/2) / Γ((mu+1-x)/2)` is the Mellin transform of `t^x J_mu(t)`.
+fn coefficient(
+    m: usize,
+    n: usize,
+    dln: f64,
+    mu: f64,
+    offset: f64,
+    bias: f64,
+) -> FFTResult<Complex64> {
+    let y = PI * m as f64 / (n as f64 * dln);
+    let upper = Complex64::new((mu + 1.0 + bias) / 2.0, y);
+    let lower = Complex64::new((mu + 1.0 - bias) / 2.0, y);
+    let pole = |z: Complex64| z.im == 0.0 && z.re <= 0.0 && z.re.fract() == 0.0;
+    if pole(upper) {
+        return Err(FFTError::ValueError(format!(
+            "The Hankel transform is singular for mu = {mu}, bias = {bias}"
+        )));
+    }
+    if pole(lower) {
+        return Ok(Complex64::new(0.0, 0.0));
+    }
+    // Γ((mu+1-x)/2) has the conjugate of `lower` as its argument.
+    let gammas = ln_gamma(upper) - ln_gamma(lower).conj();
+    Ok((gammas + Complex64::new(bias * LN_2, 2.0 * y * (LN_2 - offset))).exp())
+}
+
+/// Logarithm of the gamma function for an argument that is no pole, up to
+/// multiples of 2πi: Stirling's series (DLMF 5.11.1) after a shift to the
+/// right (DLMF 5.5.1).
+fn ln_gamma(z: Complex64) -> Complex64 {
+    // B_2k / (2k (2k-1))
+    const SERIES: [f64; 8] = [
+        1.0 / 12.0,
+        -1.0 / 360.0,
+        1.0 / 1260.0,
+        -1.0 / 1680.0,
+        1.0 / 1188.0,
+        -691.0 / 360360.0,
+        1.0 / 156.0,
+        -3617.0 / 122400.0,
+    ];
+    let mut z = z;
+    let mut shift = Complex64::new(0.0, 0.0);
+    while z.re < 0.0 || z.norm_sqr() < 144.0 {
+        shift += z.ln();
+        z += 1.0;
+    }
+    let inverse = z.inv();
+    let square = inverse * inverse;
+    let tail = SERIES
+        .iter()
+        .rev()
+        .fold(Complex64::new(0.0, 0.0), |sum, &c| sum * square + c);
+    (z - 0.5) * z.ln() - z + 0.5 * TAU.ln() + tail * inverse - shift
+}
+
+/// Sample points of the discrete Hankel transform
 ///
 /// # Arguments
 ///
 /// * `n` - Number of sample points
 /// * `dln` - Logarithmic spacing
-/// * `offset` - Logarithmic offset
+/// * `offset` - Logarithm of the central point
 ///
 /// # Returns
 ///
-/// Sample points for the transform
-#[allow(dead_code)]
+/// `exp((j - (n-1)/2) dln + offset)` for `j` from 0 to `n-1`
 pub fn fht_sample_points(n: usize, dln: f64, offset: f64) -> Vec<f64> {
+    let center = (n as f64 - 1.0) / 2.0;
     (0..n)
-        .map(|i| ((i as f64 - n as f64 / 2.0) * dln + offset).exp())
+        .map(|j| ((j as f64 - center) * dln + offset).exp())
         .collect()
 }
 
-/// Bandwidth-saturated SIMD implementation of Fast Hankel Transform
-///
-/// This ultra-optimized implementation targets 80-90% memory bandwidth utilization
-/// through vectorized mathematical operations and cache-aware processing.
-///
-/// # Arguments
-///
-/// * `a` - Real input array, logarithmically spaced
-/// * `dln` - Uniform logarithmic spacing
-/// * `mu` - Order of the Bessel function
-/// * `offset` - Offset of logarithmic spacing
-/// * `bias` - Power law bias index
-///
-/// # Returns
-///
-/// Transformed output with bandwidth-saturated SIMD processing
-///
-/// # Performance
-///
-/// - Expected speedup: 10-18x over scalar implementation
-/// - Memory bandwidth utilization: 80-90%
-/// - Optimized for arrays >= 64 samples
-#[allow(dead_code)]
+/// The same as [`fht`], which takes most of its time in the FFT
 pub fn fht_bandwidth_saturated_simd(
     a: &[f64],
     dln: f64,
@@ -204,271 +263,10 @@ pub fn fht_bandwidth_saturated_simd(
     offset: Option<f64>,
     bias: Option<f64>,
 ) -> FFTResult<Vec<f64>> {
-    use scirs2_core::simd_ops::{PlatformCapabilities, SimdUnifiedOps};
-
-    let n = a.len();
-    if n == 0 {
-        return Err(FFTError::ValueError(
-            "Input array cannot be empty".to_string(),
-        ));
-    }
-
-    let offset = offset.unwrap_or(0.0);
-    let bias = bias.unwrap_or(0.0);
-
-    // Detect platform capabilities
-    let caps = PlatformCapabilities::detect();
-
-    // Use SIMD implementation for sufficiently large inputs
-    if n >= 64 && (caps.has_avx2() || caps.has_avx512()) {
-        fht_bandwidth_saturated_simd_impl(a, dln, mu, offset, bias)
-    } else {
-        // Fall back to scalar implementation for small sizes
-        fht(a, dln, mu, Some(offset), Some(bias))
-    }
+    fht(a, dln, mu, offset, bias)
 }
 
-/// Internal implementation of bandwidth-saturated SIMD FHT
-#[allow(dead_code)]
-fn fht_bandwidth_saturated_simd_impl(
-    a: &[f64],
-    dln: f64,
-    mu: f64,
-    offset: f64,
-    bias: f64,
-) -> FFTResult<Vec<f64>> {
-    use scirs2_core::simd_ops::SimdUnifiedOps;
-
-    let n = a.len();
-
-    // Calculate the FFTLog coefficients with SIMD optimization
-    let coeffs = fht_coefficients_bandwidth_saturated_simd(n, dln, mu, offset, bias)?;
-
-    // Multiply input by coefficients using bandwidth-saturated SIMD
-    let modified_input = fht_multiply_bandwidth_saturated_simd(a, &coeffs)?;
-
-    // Apply FFT
-    let spectrum = crate::fft(&modified_input, None)?;
-
-    // Extract real parts with SIMD optimization
-    let result = fht_extract_real_bandwidth_saturated_simd(&spectrum, n)?;
-
-    Ok(result)
-}
-
-/// Bandwidth-saturated SIMD computation of FFTLog coefficients
-#[allow(dead_code)]
-fn fht_coefficients_bandwidth_saturated_simd(
-    n: usize,
-    dln: f64,
-    mu: f64,
-    offset: f64,
-    bias: f64,
-) -> FFTResult<Vec<f64>> {
-    use scirs2_core::simd_ops::SimdUnifiedOps;
-
-    let mut coeffs = vec![0.0; n];
-    let chunk_size = 8; // Process 8 elements per SIMD iteration
-
-    // Convert constants to f32 for SIMD processing
-    let dln_f32 = dln as f32;
-    let mu_f32 = mu as f32;
-    let offset_f32 = offset as f32;
-    let bias_f32 = bias as f32;
-    let n_f32 = n as f32;
-    let two_pi = (2.0 * PI) as f32;
-
-    for chunk_start in (0..n).step_by(chunk_size) {
-        let chunk_end = (chunk_start + chunk_size).min(n);
-        let chunk_len = chunk_end - chunk_start;
-
-        if chunk_len == chunk_size {
-            // Prepare indices for this chunk
-            let mut indices = vec![0.0f32; chunk_size];
-            for (i, idx) in indices.iter_mut().enumerate() {
-                *idx = (chunk_start + i) as f32;
-            }
-
-            // Compute m = i - n/2
-            let mut m_values = vec![0.0f32; chunk_size];
-            let n_half = vec![n_f32 / 2.0; chunk_size];
-            simd_sub_f32_ultra_vec(&indices, &n_half, &mut m_values);
-
-            // Compute k = 2π * m / (n * dln)
-            let mut k_values = vec![0.0f32; chunk_size];
-            let mut temp = vec![0.0f32; chunk_size];
-            let two_pi_vec = vec![two_pi; chunk_size];
-            let n_dln = vec![n_f32 * dln_f32; chunk_size];
-
-            simd_mul_f32_ultra_vec(&two_pi_vec, &m_values, &mut temp);
-            simd_div_f32_ultra_vec(&temp, &n_dln, &mut k_values);
-
-            // Compute k^μ using ultra-optimized SIMD
-            let mut k_pow_mu = vec![0.0f32; chunk_size];
-            let mu_vec = vec![mu_f32; chunk_size];
-            simd_pow_f32_ultra_vec(&k_values, &mu_vec, &mut k_pow_mu);
-
-            // Compute exp(-k²/4) using ultra-optimized SIMD
-            let mut k_squared = vec![0.0f32; chunk_size];
-            simd_mul_f32_ultra_vec(&k_values, &k_values, &mut k_squared);
-
-            let mut neg_k_squared_quarter = vec![0.0f32; chunk_size];
-            let quarter_neg = vec![-0.25f32; chunk_size];
-            simd_mul_f32_ultra_vec(&k_squared, &quarter_neg, &mut neg_k_squared_quarter);
-
-            let mut exp_term = vec![0.0f32; chunk_size];
-            simd_exp_f32_ultra_vec(&neg_k_squared_quarter, &mut exp_term);
-
-            // Basic coefficient = k^μ * exp(-k²/4)
-            let mut basic_coeff = vec![0.0f32; chunk_size];
-            simd_mul_f32_ultra_vec(&k_pow_mu, &exp_term, &mut basic_coeff);
-
-            // Apply bias correction if needed
-            let mut biased_coeff = vec![0.0f32; chunk_size];
-            if bias != 0.0 {
-                // (1 + bias * k²)^(-bias/2)
-                let mut bias_k_squared = vec![0.0f32; chunk_size];
-                let bias_vec = vec![bias_f32; chunk_size];
-                simd_mul_f32_ultra_vec(&bias_vec, &k_squared, &mut bias_k_squared);
-
-                let mut one_plus_bias_k_sq = vec![0.0f32; chunk_size];
-                let ones = vec![1.0f32; chunk_size];
-                simd_add_f32_ultra_vec(&ones, &bias_k_squared, &mut one_plus_bias_k_sq);
-
-                let mut bias_correction = vec![0.0f32; chunk_size];
-                let neg_bias_half = vec![-bias_f32 / 2.0; chunk_size];
-                simd_pow_f32_ultra_vec(&one_plus_bias_k_sq, &neg_bias_half, &mut bias_correction);
-
-                simd_mul_f32_ultra_vec(&basic_coeff, &bias_correction, &mut biased_coeff);
-            } else {
-                biased_coeff.copy_from_slice(&basic_coeff);
-            }
-
-            // Apply phase offset: cos(offset * k)
-            let mut phase_terms = vec![0.0f32; chunk_size];
-            if offset != 0.0 {
-                let mut offset_k = vec![0.0f32; chunk_size];
-                let offset_vec = vec![offset_f32; chunk_size];
-                simd_mul_f32_ultra_vec(&offset_vec, &k_values, &mut offset_k);
-
-                simd_cos_f32_ultra_vec(&offset_k, &mut phase_terms);
-            } else {
-                phase_terms.fill(1.0);
-            }
-
-            // Final coefficient = biased_coeff * cos(offset * k)
-            let mut final_coeff = vec![0.0f32; chunk_size];
-            simd_mul_f32_ultra_vec(&biased_coeff, &phase_terms, &mut final_coeff);
-
-            // Store results
-            for (i, &coeff) in final_coeff.iter().enumerate() {
-                coeffs[chunk_start + i] = coeff as f64;
-            }
-        } else {
-            // Handle remaining elements with scalar processing
-            for i in chunk_start..chunk_end {
-                let m = i as f64 - n as f64 / 2.0;
-                let k = 2.0 * PI * m / (n as f64 * dln);
-
-                let basic_coeff = k.powf(mu) * (-(k * k) / 4.0).exp();
-
-                let biased_coeff = if bias != 0.0 {
-                    basic_coeff * (1.0 + bias * k * k).powf(-bias / 2.0)
-                } else {
-                    basic_coeff
-                };
-
-                let phase = offset * k;
-                coeffs[i] = biased_coeff * phase.cos();
-            }
-        }
-    }
-
-    Ok(coeffs)
-}
-
-/// Bandwidth-saturated SIMD element-wise multiplication
-#[allow(dead_code)]
-fn fht_multiply_bandwidth_saturated_simd(a: &[f64], coeffs: &[f64]) -> FFTResult<Vec<f64>> {
-    use scirs2_core::simd_ops::SimdUnifiedOps;
-
-    let n = a.len();
-    let mut result = vec![0.0; n];
-    let chunk_size = 8;
-
-    for chunk_start in (0..n).step_by(chunk_size) {
-        let chunk_end = (chunk_start + chunk_size).min(n);
-        let chunk_len = chunk_end - chunk_start;
-
-        if chunk_len == chunk_size {
-            // Convert to f32 for SIMD processing
-            let mut a_chunk: Vec<f32> = a[chunk_start..chunk_end]
-                .iter()
-                .map(|&x| x as f32)
-                .collect();
-            let mut coeffs_chunk: Vec<f32> = coeffs[chunk_start..chunk_end]
-                .iter()
-                .map(|&x| x as f32)
-                .collect();
-
-            // Perform SIMD multiplication
-            let mut product_chunk = vec![0.0f32; chunk_size];
-            simd_mul_f32_ultra_vec(&a_chunk, &coeffs_chunk, &mut product_chunk);
-
-            // Store results
-            for (i, &prod) in product_chunk.iter().enumerate() {
-                result[chunk_start + i] = prod as f64;
-            }
-        } else {
-            // Handle remaining elements
-            for i in chunk_start..chunk_end {
-                result[i] = a[i] * coeffs[i];
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Bandwidth-saturated SIMD extraction of real parts from complex spectrum
-#[allow(dead_code)]
-fn fht_extract_real_bandwidth_saturated_simd(
-    spectrum: &[scirs2_core::numeric::Complex64],
-    n: usize,
-) -> FFTResult<Vec<f64>> {
-    use scirs2_core::simd_ops::SimdUnifiedOps;
-
-    let mut result = vec![0.0; n];
-    let chunk_size = 8;
-
-    for chunk_start in (0..n).step_by(chunk_size) {
-        let chunk_end = (chunk_start + chunk_size).min(n);
-        let chunk_len = chunk_end - chunk_start;
-
-        if chunk_len == chunk_size {
-            // Extract real parts using SIMD
-            let mut real_parts = vec![0.0f32; chunk_size];
-            for (i, &complex_val) in spectrum[chunk_start..chunk_end].iter().enumerate() {
-                real_parts[i] = complex_val.re as f32;
-            }
-
-            // Store results (no further processing needed for real parts)
-            for (i, &real_val) in real_parts.iter().enumerate() {
-                result[chunk_start + i] = real_val as f64;
-            }
-        } else {
-            // Handle remaining elements
-            for i in chunk_start..chunk_end {
-                result[i] = spectrum[i].re;
-            }
-        }
-    }
-
-    Ok(result)
-}
-
-/// Bandwidth-saturated SIMD implementation of inverse Fast Hankel Transform
-#[allow(dead_code)]
+/// The same as [`ifht`]
 pub fn ifht_bandwidth_saturated_simd(
     a: &[f64],
     dln: f64,
@@ -476,95 +274,19 @@ pub fn ifht_bandwidth_saturated_simd(
     offset: Option<f64>,
     bias: Option<f64>,
 ) -> FFTResult<Vec<f64>> {
-    // For orthogonal transforms, the inverse uses adjusted bias
-    let bias_inv = -bias.unwrap_or(0.0);
-    fht_bandwidth_saturated_simd(a, dln, mu, offset, Some(bias_inv))
+    ifht(a, dln, mu, offset, bias)
 }
 
-/// Bandwidth-saturated SIMD computation of sample points
-///
-/// Optimizes exponential computations for logarithmically spaced sample points.
-#[allow(dead_code)]
+/// The same as [`fht_sample_points`]
 pub fn fht_sample_points_bandwidth_saturated_simd(n: usize, dln: f64, offset: f64) -> Vec<f64> {
-    use scirs2_core::simd_ops::{PlatformCapabilities, SimdUnifiedOps};
-
-    let caps = PlatformCapabilities::detect();
-
-    // Use SIMD optimization for sufficiently large arrays
-    if n >= 32 && (caps.has_avx2() || caps.has_avx512()) {
-        fht_sample_points_simd_impl(n, dln, offset)
-    } else {
-        // Fall back to scalar implementation
-        fht_sample_points(n, dln, offset)
-    }
+    fht_sample_points(n, dln, offset)
 }
 
-/// Internal SIMD implementation of sample points computation
-#[allow(dead_code)]
-fn fht_sample_points_simd_impl(n: usize, dln: f64, offset: f64) -> Vec<f64> {
-    use scirs2_core::simd_ops::SimdUnifiedOps;
-
-    let mut points = vec![0.0; n];
-    let chunk_size = 8;
-
-    // Convert constants to f32
-    let dln_f32 = dln as f32;
-    let offset_f32 = offset as f32;
-    let n_f32 = n as f32;
-
-    for chunk_start in (0..n).step_by(chunk_size) {
-        let chunk_end = (chunk_start + chunk_size).min(n);
-        let chunk_len = chunk_end - chunk_start;
-
-        if chunk_len == chunk_size {
-            // Prepare indices
-            let mut indices = vec![0.0f32; chunk_size];
-            for (i, idx) in indices.iter_mut().enumerate() {
-                *idx = (chunk_start + i) as f32;
-            }
-
-            // Compute (i - n/2) * dln + offset
-            let mut arguments = vec![0.0f32; chunk_size];
-            let n_half = vec![n_f32 / 2.0; chunk_size];
-            let dln_vec = vec![dln_f32; chunk_size];
-            let offset_vec = vec![offset_f32; chunk_size];
-
-            // (i - n/2)
-            let mut i_minus_n_half = vec![0.0f32; chunk_size];
-            simd_sub_f32_ultra_vec(&indices, &n_half, &mut i_minus_n_half);
-
-            // (i - n/2) * dln
-            let mut temp = vec![0.0f32; chunk_size];
-            simd_mul_f32_ultra_vec(&i_minus_n_half, &dln_vec, &mut temp);
-
-            // + offset
-            simd_add_f32_ultra_vec(&temp, &offset_vec, &mut arguments);
-
-            // exp(arguments)
-            let mut exp_values = vec![0.0f32; chunk_size];
-            simd_exp_f32_ultra_vec(&arguments, &mut exp_values);
-
-            // Store results
-            for (i, &exp_val) in exp_values.iter().enumerate() {
-                points[chunk_start + i] = exp_val as f64;
-            }
-        } else {
-            // Handle remaining elements
-            for i in chunk_start..chunk_end {
-                let arg = (i as f64 - n as f64 / 2.0) * dln + offset;
-                points[i] = arg.exp();
-            }
-        }
-    }
-
-    points
-}
-
-/// High-performance FFTLog method with comprehensive SIMD optimizations
+/// [`fht`] together with the points of its result
 ///
-/// Combines all bandwidth-saturated SIMD enhancements for maximum performance
-/// in Fast Hankel Transform computations.
-#[allow(dead_code)]
+/// `k_opt` is the product of the central points `k_c r_c`, by default 1, and
+/// `offset` the logarithm of a further factor. The points are those for input
+/// at `fht_sample_points(n, dln, 0.0)`.
 pub fn fft_log_bandwidth_saturated_simd(
     input: &[f64],
     dln: f64,
@@ -573,32 +295,15 @@ pub fn fft_log_bandwidth_saturated_simd(
     bias: Option<f64>,
     k_opt: Option<f64>,
 ) -> FFTResult<(Vec<f64>, Vec<f64>)> {
-    use scirs2_core::simd_ops::PlatformCapabilities;
-
-    let n = input.len();
-    let caps = PlatformCapabilities::detect();
-
-    // Use comprehensive SIMD optimization for large inputs
-    if n >= 128 && (caps.has_avx2() || caps.has_avx512()) {
-        let offset = offset.unwrap_or(0.0);
-        let k_opt = k_opt.unwrap_or(1.0);
-
-        // Compute forward transform with SIMD
-        let output = fht_bandwidth_saturated_simd(input, dln, mu, Some(offset), bias)?;
-
-        // Compute corresponding k points with SIMD
-        let k_points =
-            fht_sample_points_bandwidth_saturated_simd(n, 2.0 * PI / (n as f64 * dln), -offset);
-
-        Ok((output, k_points))
-    } else {
-        // Fall back to scalar implementation
-        let offset = offset.unwrap_or(0.0);
-        let output = fht(input, dln, mu, Some(offset), bias)?;
-        let k_points = fht_sample_points(n, 2.0 * PI / (n as f64 * dln), -offset);
-
-        Ok((output, k_points))
+    let product = k_opt.unwrap_or(1.0);
+    if product <= 0.0 {
+        return Err(FFTError::ValueError(format!(
+            "k_opt must be positive, got {product}"
+        )));
     }
+    let offset = offset.unwrap_or(0.0) + product.ln();
+    let output = fht(input, dln, mu, Some(offset), bias)?;
+    Ok((output, fht_sample_points(input.len(), dln, offset)))
 }
 
 #[cfg(test)]
@@ -606,38 +311,171 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
 
+    fn signal(n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| (1.3 * i as f64).sin() + 0.1 * i as f64)
+            .collect()
+    }
+
+    /// Values of `scipy.fft.fht` and `scipy.fft.fhtoffset`
     #[test]
-    fn test_fht_basic() {
-        let n = 64;
-        let dln = 0.1;
-        let mu = 0.0;
+    fn values_of_scipy() {
+        let cases: [(usize, f64, f64, f64, f64, &[f64], f64); 4] = [
+            (
+                8,
+                0.1,
+                0.0,
+                0.0,
+                0.0,
+                &[
+                    0.024361009311001658,
+                    0.12772902772525163,
+                    1.1096779176887612,
+                    1.9403060614909557,
+                    0.5715167085809847,
+                    -0.5140435970537072,
+                    0.4376211740097551,
+                    0.5434321363933001,
+                ],
+                0.047483887457456575,
+            ),
+            (
+                9,
+                0.25,
+                1.5,
+                0.3,
+                0.2,
+                &[
+                    0.9241319055042018,
+                    2.1029634787571987,
+                    0.8111762036614675,
+                    -0.35121329377280924,
+                    0.20555853449242512,
+                    1.6169173962801178,
+                    0.6861553971789964,
+                    -0.7448551120375179,
+                    -0.4189321414114239,
+                ],
+                0.21233385201511318,
+            ),
+            (
+                16,
+                0.02,
+                2.0,
+                -0.4,
+                -0.35,
+                &[
+                    0.7215325274759002,
+                    0.33903379864497785,
+                    0.5948469014564406,
+                    0.7257259053752873,
+                    0.6463885130140782,
+                    0.5987338124943433,
+                    0.5354691422792499,
+                    0.49939855992076065,
+                    0.2649889194105118,
+                    0.38527633046801535,
+                    0.5788196125966387,
+                    0.36671003354555953,
+                    0.3524258027621771,
+                    0.3352580364622092,
+                    0.6529123767179483,
+                    0.9145978275898188,
+                ],
+                -0.4033238917629899,
+            ),
+            (
+                7,
+                1.1,
+                0.5,
+                0.7,
+                0.5,
+                &[
+                    4.012495969401083,
+                    -1.416101346754712,
+                    -0.04511858786221249,
+                    0.16218615541155565,
+                    1.3232291300154593,
+                    0.2236787614465444,
+                    -0.18733927682943047,
+                ],
+                0.314159770058832,
+            ),
+        ];
 
-        // Create a simple test signal
-        let x: Vec<f64> = (0..n)
-            .map(|i| ((i as f64 - n as f64 / 2.0) * dln).exp())
-            .collect();
-
-        // Test forward transform
-        let y = fht(&x, dln, mu, None, None).expect("Operation failed");
-        assert_eq!(y.len(), n);
-
-        // Test inverse transform
-        let x_recovered = ifht(&y, dln, mu, None, None).expect("Operation failed");
-        assert_eq!(x_recovered.len(), n);
+        for (n, dln, mu, offset, bias, exact, best) in cases {
+            let y = fht(&signal(n), dln, mu, Some(offset), Some(bias)).expect("fht");
+            assert_eq!(y.len(), n);
+            for (f, e) in y.iter().zip(exact) {
+                assert!((f - e).abs() < 1e-12, "{f} instead of {e}");
+            }
+            let found = fhtoffset(dln, mu, Some(offset), Some(bias)).expect("offset");
+            assert!((found - best).abs() < 1e-12, "{found} instead of {best}");
+        }
     }
 
     #[test]
-    fn test_fhtoffset() {
-        let dln = 0.1;
-        let mu = 0.5;
+    fn inverse_gives_the_input_back() {
+        for n in [2, 7, 64, 129, 1000] {
+            for (mu, bias) in [(0.0, 0.0), (0.5, 0.3), (2.0, -0.5), (1.0, 1.0), (-0.5, 0.1)] {
+                for dln in [0.01, 0.1, 0.9] {
+                    let a = signal(n);
+                    let best = fhtoffset(dln, mu, Some(0.2), Some(bias)).expect("offset");
+                    // Without the optimal offset only odd lengths return.
+                    for offset in [best, 0.2].into_iter().take(1 + n % 2) {
+                        let y = fht(&a, dln, mu, Some(offset), Some(bias)).expect("fht");
+                        let back = ifht(&y, dln, mu, Some(offset), Some(bias)).expect("ifht");
+                        // Without bias the transform is orthogonal.
+                        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        if bias == 0.0 {
+                            assert_relative_eq!(norm(&a), norm(&y), max_relative = 1e-12);
+                            for (f, e) in back.iter().zip(&a) {
+                                let error = (f - e).abs() / norm(&a);
+                                assert!(error < 1e-11, "{n} {dln} {offset}: {error:e}");
+                            }
+                        }
+                        let edge = (bias.abs() * dln * n as f64 / 2.0).exp();
+                        if edge < 1e3 {
+                            for (f, e) in back.iter().zip(&a) {
+                                let bound = 1e-10 * edge * edge * norm(&a);
+                                assert!((f - e).abs() < bound, "{n} {mu} {bias} {dln}: {f} {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-        // Test with zero bias
-        let offset1 = fhtoffset(dln, mu, None, Some(0.0)).expect("Operation failed");
-        assert_relative_eq!(offset1, 0.0, epsilon = 1e-10);
+    /// r^(mu+1) exp(-r²/2) is its own transform with the kernel J_mu(kr) k.
+    #[test]
+    fn transform_of_a_gaussian() {
+        for (n, mu, bias) in [(256, 0.0, 0.0), (255, 1.0, 0.0), (256, 2.5, -0.2)] {
+            let dln = 0.07;
+            let f = |r: f64| r.powf(mu + 1.0) * (-r * r / 2.0).exp();
+            let offset = fhtoffset(dln, mu, None, Some(bias)).expect("offset");
+            let a: Vec<f64> = fht_sample_points(n, dln, 0.0)
+                .iter()
+                .map(|&r| f(r))
+                .collect();
+            let y = fht(&a, dln, mu, Some(offset), Some(bias)).expect("fht");
+            for (k, y) in fht_sample_points(n, dln, offset).iter().zip(y) {
+                let exact = f(*k);
+                // The sequence is taken as periodic, which cuts off at r_0.
+                let bound = 1e-12 + a[0].abs();
+                assert!((y - exact).abs() < bound, "{k}: {y} {exact}");
+            }
+        }
+    }
 
-        // Test with non-zero bias and initial guess
-        let offset2 = fhtoffset(dln, mu, Some(0.5), Some(1.0)).expect("Operation failed");
-        assert_relative_eq!(offset2, 0.5, epsilon = 1e-10);
+    #[test]
+    fn singular_transforms_are_errors() {
+        let a = signal(8);
+        assert!(fht(&a, 0.1, 0.0, None, Some(-1.0)).is_err());
+        assert!(fht(&a, 0.1, 0.0, None, Some(1.0)).is_ok());
+        assert!(ifht(&a, 0.1, 0.0, None, Some(1.0)).is_err());
+        assert!(fht(&a, 0.0, 0.0, None, None).is_err());
+        assert!(fht(&[], 0.1, 0.0, None, None).is_err());
     }
 
     #[test]

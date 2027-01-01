@@ -4,19 +4,18 @@
 //! using the Inverse Hermitian Fast Fourier Transform (IHFFT).
 
 use crate::error::{FFTError, FFTResult};
-use crate::fft::ifft;
-use scirs2_core::ndarray::{Array, Array2, ArrayView, ArrayView2, IxDyn};
+use crate::hermitian_core::{to_real, Plan, Sign};
+use scirs2_core::ndarray::{Array, Array2, ArrayView, ArrayView1, ArrayView2, Ix2, IxDyn};
 use scirs2_core::numeric::Complex64;
 use scirs2_core::numeric::NumCast;
 use std::fmt::Debug;
-
-use super::symmetric::{enforce_hermitian_symmetry, enforce_hermitian_symmetry_nd};
-use super::utility::{other_axis_index_combinations, try_as_complex, HfftNorm};
 
 /// Compute the 1-dimensional inverse Hermitian FFT.
 ///
 /// This function computes the inverse FFT of real-valued input, producing
 /// a Hermitian-symmetric complex output (where `a[i] = conj(a[-i])`).
+///
+/// The result has all `n` values; SciPy's `ihfft` returns the first `n/2 + 1` of them.
 ///
 /// # Arguments
 ///
@@ -57,85 +56,17 @@ where
         ));
     }
 
-    // For f64 input, use fast path
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-        // This is a safe transmutation since we've verified the types match
-        let real_input: &[f64] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const f64, x.len()) };
-        return _ihfft_real(real_input, n, norm);
-    }
-
-    // For other types, handle conversion
-    let mut real_input = Vec::with_capacity(x.len());
-
-    for &val in x {
-        // For complex types, just take the real part
-        if let Some(c) = try_as_complex(val) {
-            real_input.push(c.re);
-            continue;
-        }
-
-        // Try direct conversion to f64
-        if let Some(val_f64) = NumCast::from(val) {
-            real_input.push(val_f64);
-            continue;
-        }
-
-        // If we can't convert, return an error
-        return Err(FFTError::ValueError(format!(
-            "Could not convert {val:?} to f64"
-        )));
-    }
-
-    _ihfft_real(&real_input, n, norm)
-}
-
-/// Internal implementation for f64 input
-#[allow(dead_code)]
-fn _ihfft_real(x: &[f64], n: Option<usize>, norm: Option<&str>) -> FFTResult<Vec<Complex64>> {
-    let n_input = x.len();
-    let n_fft = n.unwrap_or(n_input);
-
-    // Create a complex array from the real input
-    let mut complex_input = Vec::with_capacity(n_fft);
-    for &val in x.iter().take(n_fft) {
-        complex_input.push(Complex64::new(val, 0.0));
-    }
-    // Pad with zeros if necessary
-    complex_input.resize(n_fft, Complex64::new(0.0, 0.0));
-
-    // Compute the inverse FFT. `ifft()` already applies its own built-in
-    // `1/n_fft` scale (the "backward"-mode default for an inverse
-    // transform); undo that and re-apply whichever scale the caller
-    // actually requested via `norm`, matching `numpy.fft.ihfft`'s semantics
-    // for the inverse-type half of the hfft/ihfft pair.
-    let mut ifft_result = ifft(&complex_input, Some(n_fft))?;
-    let scale = HfftNorm::parse(norm)?.inverse_scale(n_fft)? * n_fft as f64;
-    for val in ifft_result.iter_mut() {
-        *val *= scale;
-    }
-
-    // Enforce Hermitian symmetry on the result
-    // The DC component should be real
-    let mut result = Vec::with_capacity(ifft_result.len());
-    if !ifft_result.is_empty() {
-        // Make DC component real
-        result.push(Complex64::new(ifft_result[0].re, 0.0));
-
-        // For the remaining components, compute the conjugate reflection
-        // This is equivalent to div_ceil(n_fft, 2) but works with older Rust versions
-        #[allow(clippy::manual_div_ceil)]
-        let mid = (n_fft + 1) / 2;
-        result.extend_from_slice(&ifft_result[1..mid]);
-
-        // Generate the other half by conjugate reflection
-        for i in (1..n_fft - mid + 1).rev() {
-            let val = ifft_result[i].conj();
-            result.push(val);
-        }
-    }
-
-    Ok(result)
+    let plan = Plan::new(
+        &[x.len()],
+        n.as_ref().map(std::slice::from_ref),
+        None,
+        |n| n,
+    )?;
+    let y = to_real(&ArrayView1::from(x).into_dyn())?;
+    Ok(plan
+        .full(y, Sign::Plus, plan.inverse_scale(norm)?)?
+        .into_raw_vec_and_offset()
+        .0)
 }
 
 /// Compute the 2-dimensional inverse Hermitian FFT.
@@ -163,106 +94,18 @@ pub fn ihfft2<T>(
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // General case for other types
-    let (n_rows, n_cols) = x.dim();
-
-    // Convert input to real array
-    let mut real_input = Array2::zeros((n_rows, n_cols));
-    for r in 0..n_rows {
-        for c in 0..n_cols {
-            if let Some(val_f64) = NumCast::from(x[[r, c]]) {
-                real_input[[r, c]] = val_f64;
-                continue;
-            }
-
-            // If we can't convert, return an error
-            let val = x[[r, c]];
-            return Err(FFTError::ValueError(format!(
-                "Could not convert {val:?} to f64"
-            )));
-        }
-    }
-
-    _ihfft2_real(&real_input.view(), shape, axes, norm)
-}
-
-/// Internal implementation for f64 input
-#[allow(dead_code)]
-fn _ihfft2_real(
-    x: &ArrayView2<f64>,
-    shape: Option<(usize, usize)>,
-    axes: Option<(usize, usize)>,
-    norm: Option<&str>,
-) -> FFTResult<Array2<Complex64>> {
-    // Extract dimensions
-    let (n_rows, n_cols) = x.dim();
-
-    // Get output shape
-    let (out_rows, out_cols) = shape.unwrap_or((n_rows, n_cols));
-
-    // Get axes
-    let (axis_0, axis_1) = axes.unwrap_or((0, 1));
-    if axis_0 >= 2 || axis_1 >= 2 {
-        return Err(FFTError::ValueError(
-            "Axes must be 0 or 1 for 2D arrays".to_string(),
-        ));
-    }
-
-    // Each `ifft()` pass below bakes in its own `1/n` scale; the total
-    // built-in scale after both passes is `1/(out_rows*out_cols)`. Undo that
-    // and re-apply whichever scale the caller actually requested via `norm`,
-    // using the total number of transformed elements (matching NumPy/SciPy's
-    // `ifftn` convention).
-    let total_elements = out_rows.saturating_mul(out_cols);
-    let scale = HfftNorm::parse(norm)?.inverse_scale(total_elements)? * total_elements as f64;
-
-    // Create complex input array from real values
-    let complex_input = Array2::from_shape_fn((n_rows, n_cols), |idx| Complex64::new(x[idx], 0.0));
-
-    // Create a flattened temporary array for the first IFFT along axis 0
-    let mut temp = Array2::zeros((out_rows, n_cols));
-
-    // Perform 1D IFFTs along axis 0 (rows)
-    for c in 0..n_cols {
-        // Extract a column
-        let mut col = Vec::with_capacity(n_rows);
-        for r in 0..n_rows {
-            col.push(complex_input[[r, c]]);
-        }
-
-        // Perform 1D IFFT for this column (norm is applied once below)
-        let ifft_col = ifft(&col, Some(out_rows))?;
-
-        // Store the result in the temporary array
-        for r in 0..out_rows {
-            temp[[r, c]] = ifft_col[r];
-        }
-    }
-
-    // Create the final output array
-    let mut output = Array2::zeros((out_rows, out_cols));
-
-    // Perform 1D IFFTs along axis 1 (columns)
-    for r in 0..out_rows {
-        // Extract a row
-        let mut row = Vec::with_capacity(n_cols);
-        for c in 0..n_cols {
-            row.push(temp[[r, c]]);
-        }
-
-        // Perform 1D IFFT for this row (norm is applied once below)
-        let ifft_row = ifft(&row, Some(out_cols))?;
-
-        // Store the result, scaled per the requested norm mode
-        for c in 0..out_cols {
-            output[[r, c]] = ifft_row[c] * scale;
-        }
-    }
-
-    // Enforce Hermitian symmetry on the output
-    enforce_hermitian_symmetry(&mut output);
-
-    Ok(output)
+    let shape = shape.map(|(r, c)| [r, c]);
+    let axes = axes.map(|(a, b)| [a, b]);
+    let plan = Plan::new(
+        x.shape(),
+        shape.as_ref().map(|s| &s[..]),
+        axes.as_ref().map(|a| &a[..]),
+        |n| n,
+    )?;
+    let y = to_real(&x.view().into_dyn())?;
+    plan.full(y, Sign::Plus, plan.inverse_scale(norm)?)?
+        .into_dimensionality::<Ix2>()
+        .map_err(|e| FFTError::DimensionError(e.to_string()))
 }
 
 /// Compute the N-dimensional inverse Hermitian FFT.
@@ -288,168 +131,14 @@ pub fn ihfftn<T>(
     shape: Option<Vec<usize>>,
     axes: Option<Vec<usize>>,
     norm: Option<&str>,
-    overwrite_x: Option<bool>,
-    workers: Option<usize>,
+    _overwrite_x: Option<bool>,
+    _workers: Option<usize>,
 ) -> FFTResult<Array<Complex64, IxDyn>>
 where
     T: NumCast + Copy + Debug + 'static,
 {
-    // For other types, convert to real and call the internal implementation
-    let xshape = x.shape().to_vec();
-
-    // Convert input to real array
-    let real_input = Array::from_shape_fn(IxDyn(&xshape), |idx| {
-        let val = x[idx.clone()];
-
-        // Try direct conversion to f64
-        if let Some(val_f64) = NumCast::from(val) {
-            return val_f64;
-        }
-
-        // If we can't convert, return 0.0 for now
-        // In a production environment, we might want to throw an error here
-        0.0
-    });
-
-    _ihfftn_real(&real_input.view(), shape, axes, norm, overwrite_x, workers)
-}
-
-/// Internal implementation that works directly with f64 input
-#[allow(dead_code)]
-fn _ihfftn_real(
-    x: &ArrayView<f64, IxDyn>,
-    shape: Option<Vec<usize>>,
-    axes: Option<Vec<usize>>,
-    norm: Option<&str>,
-    _overwrite_x: Option<bool>,
-    _workers: Option<usize>,
-) -> FFTResult<Array<Complex64, IxDyn>> {
-    // The overwrite_x and _workers parameters are not used in this implementation
-    // They are included for API compatibility with scipy's fftn
-
-    let xshape = x.shape().to_vec();
-    let ndim = xshape.len();
-
-    // Handle empty array case
-    if ndim == 0 || xshape.contains(&0) {
-        return Ok(Array::zeros(IxDyn(&[])));
-    }
-
-    // Determine the output shape
-    let outshape = match shape {
-        Some(s) => {
-            if s.len() != ndim {
-                return Err(FFTError::ValueError(format!(
-                    "Shape must have the same number of dimensions as input, got {} != {}",
-                    s.len(),
-                    ndim
-                )));
-            }
-            s
-        }
-        None => xshape.clone(),
-    };
-
-    // Determine the axes
-    let transform_axes = match axes {
-        Some(a) => {
-            let mut sorted_axes = a.clone();
-            sorted_axes.sort_unstable();
-            sorted_axes.dedup();
-
-            // Validate axes
-            for &ax in &sorted_axes {
-                if ax >= ndim {
-                    return Err(FFTError::ValueError(format!(
-                        "Axis {ax} is out of bounds for array of dimension {ndim}"
-                    )));
-                }
-            }
-            sorted_axes
-        }
-        None => (0..ndim).collect(),
-    };
-
-    // Simple case: 1D transform
-    if ndim == 1 {
-        let mut real_vals = Vec::with_capacity(x.len());
-        for &val in x.iter() {
-            real_vals.push(val);
-        }
-
-        let result = _ihfft_real(&real_vals, Some(outshape[0]), norm)?;
-        let mut complex_result = Array::zeros(IxDyn(&[outshape[0]]));
-
-        for i in 0..outshape[0] {
-            complex_result[i] = result[i];
-        }
-
-        return Ok(complex_result);
-    }
-
-    // Each per-axis `ifft()` pass below bakes in its own `1/axis_dim` scale;
-    // the accumulated built-in scale after every transformed axis is
-    // `1/total_elements`. Undo that and re-apply whichever scale the caller
-    // actually requested via `norm`, using the total number of elements
-    // across only the axes actually transformed (matching NumPy/SciPy's
-    // `ifftn` convention).
-    let total_elements: usize = transform_axes.iter().map(|&ax| outshape[ax]).product();
-    let scale = HfftNorm::parse(norm)?.inverse_scale(total_elements)? * total_elements as f64;
-
-    // Create a complex array from the real input
-    let complex_input =
-        Array::from_shape_fn(IxDyn(&xshape), |idx| Complex64::new(x[idx.clone()], 0.0));
-
-    // For multi-dimensional transforms, we have to transform along each axis
-    let mut array = complex_input;
-
-    // For each axis, perform a 1D transform along that axis
-    for &axis in &transform_axes {
-        // The current shape (as of this pass; earlier passes may already
-        // have resized previously-transformed axes).
-        let current_shape = array.shape().to_vec();
-        let axis_dim = outshape[axis];
-
-        // Reshape the array to transform along this axis
-        let mut workingshape = current_shape.clone();
-        workingshape[axis] = axis_dim;
-
-        // Allocate an array for the result along this axis
-        let mut axis_result = Array::zeros(IxDyn(&workingshape));
-
-        // Sweep every fiber along `axis` (i.e. every combination of the
-        // *other* axes' indices), not just the single fiber at the origin.
-        for mut indices in other_axis_index_combinations(&current_shape, axis) {
-            let mut fiber = Vec::with_capacity(current_shape[axis]);
-            for i in 0..current_shape[axis] {
-                indices[axis] = i;
-                fiber.push(array[IxDyn(&indices)]);
-            }
-
-            // Perform the 1D IFFT (unnormalized net scale; the total norm scale is applied once below)
-            let ifft_result = ifft(&fiber, Some(axis_dim))?;
-
-            // Store the result back in the working array
-            for (i, val) in ifft_result.iter().enumerate().take(axis_dim) {
-                indices[axis] = i;
-                axis_result[IxDyn(&indices)] = *val;
-            }
-        }
-
-        // Update the array for the next axis transformation
-        array = axis_result;
-    }
-
-    // Apply the requested norm scale before enforcing Hermitian symmetry
-    // (a uniform real scale factor commutes with the conjugate-reflection
-    // enforcement below).
-    array.mapv_inplace(|c| c * scale);
-
-    // Enforce Hermitian symmetry on the output
-    // For N-dimensional arrays, we use the specialized function
-    enforce_hermitian_symmetry_nd(&mut array);
-
-    Ok(array)
+    let plan = Plan::new(x.shape(), shape.as_deref(), axes.as_deref(), |n| n)?;
+    plan.full(to_real(x)?, Sign::Plus, plan.inverse_scale(norm)?)
 }
 
 #[cfg(test)]

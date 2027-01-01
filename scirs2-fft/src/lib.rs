@@ -254,6 +254,7 @@ pub mod dct;
 pub mod dst;
 pub mod fft;
 pub mod fht;
+mod hermitian_core;
 pub mod hfft;
 pub mod rfft;
 

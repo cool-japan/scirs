@@ -28,6 +28,8 @@ mod real_to_complex;
 mod symmetric;
 mod utility;
 
+pub(crate) use utility::{try_as_complex, HfftNorm};
+
 // Re-exports
 pub use complex_to_real::{hfft, hfft2, hfftn};
 pub use real_to_complex::{ihfft, ihfft2, ihfftn};

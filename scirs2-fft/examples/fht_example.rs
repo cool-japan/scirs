@@ -209,12 +209,13 @@ fn example_radial_transform() {
     // Compute the Hankel transform
     let f_transform = fht(&f, dln, mu, None, None).expect("Operation failed");
 
-    // The transform represents the radial profile of the 2D Fourier transform
+    // The transform (with the kernel k dr) represents the radial profile of the 2D Fourier transform
     println!("Mexican hat wavelet in real space");
     println!("Hankel transform gives radial frequency profile");
 
     // Find characteristic frequency
-    let k = fht_sample_points(n, dln, -2.0);
+    // The product of the central points is exp(0), so k starts from smaller values, too.
+    let k = fht_sample_points(n, dln, 2.0);
     let max_idx = f_transform
         .iter()
         .enumerate()

@@ -78,36 +78,6 @@ impl HfftNorm {
     }
 }
 
-/// Enumerate every fixed combination of indices for all axes other than
-/// `axis`, as full `shape.len()`-length index vectors (the slot at `axis`
-/// is left at `0` as a placeholder; callers overwrite it while walking the
-/// fiber along that axis).
-///
-/// This is the standard "hold every axis but one fixed, sweep the
-/// remaining one" iteration needed to apply a 1-D transform along a single
-/// axis of an N-D array: for an `(n_rows, n_cols)` array transformed along
-/// axis 1, this yields one combination per row (`n_rows` combinations
-/// total), not just the single row at index 0.
-pub(crate) fn other_axis_index_combinations(shape: &[usize], axis: usize) -> Vec<Vec<usize>> {
-    let ndim = shape.len();
-    let mut combos: Vec<Vec<usize>> = vec![vec![0; ndim]];
-    for (dim, &size) in shape.iter().enumerate() {
-        if dim == axis {
-            continue;
-        }
-        let mut expanded = Vec::with_capacity(combos.len() * size.max(1));
-        for combo in &combos {
-            for v in 0..size {
-                let mut next = combo.clone();
-                next[dim] = v;
-                expanded.push(next);
-            }
-        }
-        combos = expanded;
-    }
-    combos
-}
-
 /// Try to convert a value to Complex64
 ///
 /// This function attempts to convert different types to Complex64:
