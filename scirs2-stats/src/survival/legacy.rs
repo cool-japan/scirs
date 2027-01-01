@@ -782,7 +782,8 @@ impl ExtendedCoxModel {
     /// * `events` - Whether event was observed
     /// * `covariates` - Covariate matrix (n_samples_ x n_features)
     /// * `strata` - Optional stratification variable
-    /// * `time_varying_indices` - Indices of time-varying covariates
+    /// * `time_varying_indices` - Indices of time-varying covariates. They are only recorded in the
+    ///   returned model; the fit uses the values in `covariates` for the whole follow-up
     /// * `max_iter` - Maximum number of Newton iterations (default: 100)
     /// * `tol` - Convergence tolerance for the log-likelihood (default: 1e-6)
     pub fn fit_stratified(
