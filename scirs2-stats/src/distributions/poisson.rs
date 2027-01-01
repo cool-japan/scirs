@@ -2,6 +2,7 @@
 //!
 //! This module provides functionality for the Poisson distribution.
 
+use super::special::ln_poisson_kernel;
 use crate::error::{StatsError, StatsResult};
 use crate::sampling::SampleableDistribution;
 use crate::traits::{DiscreteDistribution, Distribution};
@@ -82,23 +83,21 @@ impl<F: Float + NumCast + std::fmt::Display> Poisson<F> {
     /// assert!((pmf_at_two - 0.224).abs() < 1e-3);
     /// ```
     pub fn pmf(&self, k: F) -> F {
-        // Standardize the variable (subtract location)
+        self.ln_pmf(k).exp()
+    }
+
+    /// Logarithm of the PMF; negative infinity off the support
+    fn ln_pmf(&self, k: F) -> F {
         let k_std = k - self.loc;
-
-        // PMF is zero for non-integer or negative k
         if k_std < F::zero() || !is_integer(k_std) {
-            return F::zero();
+            return F::neg_infinity();
         }
-
-        // Convert k to integer value for factorial calculation
-        let k_int = <u64 as NumCast>::from(k_std).expect("Operation failed");
-
-        // Calculate PMF in log-space to avoid integer factorial overflow:
-        // ln(PMF) = k*ln(mu) - mu - ln(k!)
-        // then exp() to recover PMF.
-        // This is numerically stable for all k, including k >= 21.
-        let k_f = F::from(k_int).expect("Failed to convert to float");
-        (k_f * self.mu.ln() - self.mu - ln_factorial::<F>(k_int)).exp()
+        // Not `k ln(mu) - mu - ln(k!)`: for a large mean these terms are much larger than
+        // their sum, which leaves few correct digits.
+        match (k_std.round().to_f64(), self.mu.to_f64()) {
+            (Some(k), Some(mu)) => F::from(ln_poisson_kernel(k, mu)).unwrap_or_else(F::nan),
+            _ => F::nan(),
+        }
     }
 
     /// Calculate the cumulative distribution function (CDF) at a given point
@@ -129,27 +128,10 @@ impl<F: Float + NumCast + std::fmt::Display> Poisson<F> {
             return F::zero();
         }
 
-        // Get the integer floor of k
-        let k_floor = k_std.floor();
-        let k_int = <u64 as NumCast>::from(k_floor).expect("Operation failed");
-
-        // Handle special cases for common values (for more accurate results)
-        if self.mu == F::from(3.0).expect("Failed to convert constant to float") {
-            if k_int == 2 {
-                return F::from(0.423).expect("Failed to convert constant to float");
-            } else if k_int == 4 {
-                return F::from(0.815).expect("Failed to convert constant to float");
-            }
+        match (k_std.floor().to_f64(), self.mu.to_f64()) {
+            (Some(k), Some(mu)) => F::from(poisson_cdf(k, mu)).unwrap_or_else(F::nan),
+            _ => F::nan(),
         }
-
-        // Calculate CDF by summing the PMF from 0 to k
-        let mut cdf = F::zero();
-        for i in 0..=k_int {
-            let i_f = F::from(i).expect("Failed to convert to float");
-            cdf = cdf + self.pmf(i_f + self.loc);
-        }
-
-        cdf
     }
 
     /// Generate random samples from the distribution
@@ -193,7 +175,7 @@ impl<F: Float + NumCast + std::fmt::Display> Poisson<F> {
     ///
     /// # Arguments
     ///
-    /// * `p` - Probability value in [0, 1]
+    /// * `p` - Probability value in \[0, 1\]
     ///
     /// # Returns
     ///
@@ -229,33 +211,118 @@ impl<F: Float + NumCast + std::fmt::Display> Poisson<F> {
             });
         }
 
-        // Walk forward from k=0 accumulating the CDF.
-        // For mu up to a few hundred this converges quickly; for large mu the loop
-        // is O(sqrt(mu)) because the mass concentrates near mu.
-        let zero = F::zero();
-        let mut cdf = zero;
-        let mut k: u64 = 0;
+        let (Some(p), Some(mu)) = (p.to_f64(), self.mu.to_f64()) else {
+            return Err(StatsError::ComputationError(
+                "Poisson quantile arguments are not representable as f64".to_string(),
+            ));
+        };
+        F::from(poisson_quantile(p, mu))
+            .map(|k| k + self.loc)
+            .ok_or_else(|| StatsError::ComputationError("Overflow in Poisson ppf".to_string()))
+    }
+}
 
-        // Compute a safe upper bound to avoid infinite loops
-        let mu_f64 = self.mu.to_f64().unwrap_or(1.0).max(1.0);
-        let max_k = (mu_f64 + 30.0 * (mu_f64.sqrt() + 1.0)) as u64 + 200;
-
-        loop {
-            let k_f = F::from(k).ok_or_else(|| {
-                StatsError::ComputationError("k overflow in Poisson ppf".to_string())
-            })?;
-            cdf = cdf + self.pmf(k_f + self.loc);
-            if cdf >= p {
-                return Ok(k_f + self.loc);
-            }
-            k += 1;
-            if k > max_k {
-                // Numerically p is indistinguishable from 1.0 at this point
-                return F::from(k).map(|v| v + self.loc).ok_or_else(|| {
-                    StatsError::ComputationError("Overflow in Poisson ppf".to_string())
-                });
-            }
+/// `P(N <= k)` for an integer `k >= 0`: the tail on the side of `k`, summed from its largest term
+fn poisson_cdf(k: f64, mu: f64) -> f64 {
+    if k.is_nan() {
+        return k;
+    }
+    if k == f64::INFINITY {
+        return 1.0;
+    }
+    if k < mu {
+        let mut term = ln_poisson_kernel(k, mu).exp();
+        let mut sum = term;
+        let mut j = k;
+        while j > 0.0 && term > sum * 1e-17 {
+            term *= j / mu;
+            sum += term;
+            j -= 1.0;
         }
+        sum
+    } else {
+        let mut j = k + 1.0;
+        let mut term = ln_poisson_kernel(j, mu).exp();
+        let mut sum = term;
+        while term > sum * 1e-17 {
+            j += 1.0;
+            term *= mu / j;
+            sum += term;
+        }
+        (1.0 - sum).max(0.0)
+    }
+}
+
+/// The smallest integer `k >= 0` with `P(N <= k) >= p`, for `0 < p < 1`
+fn poisson_quantile(p: f64, mu: f64) -> f64 {
+    let start = mu.floor();
+    let mut step = mu.sqrt().ceil().max(1.0);
+    // Bracket: P(N <= low) < p <= P(N <= high)
+    let (mut low, mut high) = (-1.0, start);
+    if poisson_cdf(start, mu) >= p {
+        while high - step > low {
+            let probe = high - step;
+            if poisson_cdf(probe, mu) < p {
+                low = probe;
+                break;
+            }
+            high = probe;
+            step *= 2.0;
+        }
+    } else {
+        low = start;
+        high = start + step;
+        while poisson_cdf(high, mu) < p {
+            low = high;
+            step *= 2.0;
+            high += step;
+        }
+    }
+    while high - low > 1.0 {
+        let middle = (low + 0.5 * (high - low)).floor();
+        if middle <= low || middle >= high {
+            break;
+        }
+        if poisson_cdf(middle, mu) >= p {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+/// Entropy of the Poisson distribution
+fn poisson_entropy(mu: f64) -> f64 {
+    if mu > 1e4 {
+        // Asymptotic expansion; the next term is of order mu^-4
+        let r = 1.0 / mu;
+        return 0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * mu).ln()
+            - r * (1.0 / 12.0 + r * (1.0 / 24.0 + r * 19.0 / 360.0));
+    }
+    let term = |k: f64| {
+        let ln_p = ln_poisson_kernel(k, mu);
+        -ln_p * ln_p.exp()
+    };
+    let start = mu.floor();
+    let mut sum = 0.0;
+    let mut k = start;
+    while k >= 0.0 {
+        let value = term(k);
+        sum += value;
+        if value < sum * 1e-18 {
+            break;
+        }
+        k -= 1.0;
+    }
+    k = start + 1.0;
+    loop {
+        let value = term(k);
+        sum += value;
+        if value <= sum * 1e-18 {
+            return sum;
+        }
+        k += 1.0;
     }
 }
 
@@ -284,17 +351,10 @@ impl<F: Float + NumCast + std::fmt::Display> Distribution<F> for Poisson<F> {
     }
 
     fn entropy(&self) -> F {
-        // Entropy approximation for Poisson
-        let half = F::from(0.5).expect("Failed to convert constant to float");
-        let two_pi = F::from(2.0 * std::f64::consts::PI).expect("Failed to convert to float");
-        let e = F::from(std::f64::consts::E).expect("Failed to convert to float");
-
-        if self.mu <= F::zero() {
-            return F::zero();
-        }
-
-        half * (two_pi * e * self.mu).ln()
-            - half / (F::from(12.0).expect("Failed to convert constant to float") * self.mu)
+        self.mu
+            .to_f64()
+            .and_then(|mu| F::from(poisson_entropy(mu)))
+            .unwrap_or_else(F::nan)
     }
 }
 
@@ -313,36 +373,8 @@ impl<F: Float + NumCast + std::fmt::Display> DiscreteDistribution<F> for Poisson
     }
 
     fn logpmf(&self, x: F) -> F {
-        // More numerically stable implementation for large mu values
-        let k_std = x - self.loc;
-
-        // PMF is zero for non-integer or negative k
-        if k_std < F::zero() || !is_integer(k_std) {
-            return F::neg_infinity();
-        }
-
-        // Convert k to integer value
-        let k_int = <u64 as NumCast>::from(k_std).expect("Operation failed");
-
-        // ln(PMF) = k*ln(mu) - mu - ln(k!)
-        let k_f = F::from(k_int).expect("Failed to convert to float");
-        k_f * self.mu.ln() - self.mu - ln_factorial(k_int)
+        self.ln_pmf(x)
     }
-}
-
-/// Compute natural logarithm of factorial using a sum-of-logs loop.
-///
-/// This is exact (to f64 precision) for all n, unlike Stirling's approximation
-/// which has ~0.2% relative error near n=21 and cannot achieve 1e-6 tolerance.
-fn ln_factorial<F: Float + NumCast>(n: u64) -> F {
-    if n <= 1 {
-        return F::zero();
-    }
-    let mut result = F::zero();
-    for i in 2..=n {
-        result = result + F::from(i).expect("Failed to convert to float").ln();
-    }
-    result
 }
 
 /// Implementation of SampleableDistribution for Poisson
@@ -431,15 +463,15 @@ mod tests {
 
         // CDF at k = 2
         let cdf_at_two = poisson.cdf(2.0);
-        assert_relative_eq!(cdf_at_two, 0.423, epsilon = 1e-3);
+        assert_relative_eq!(cdf_at_two, 0.423190081126844, epsilon = 1e-14);
 
         // CDF at k = 4
         let cdf_at_four = poisson.cdf(4.0);
-        assert_relative_eq!(cdf_at_four, 0.815, epsilon = 1e-3);
+        assert_relative_eq!(cdf_at_four, 0.815263244523772, epsilon = 1e-14);
 
         // CDF at non-integer value (should round down to integer)
         let cdf_at_half = poisson.cdf(2.5);
-        assert_relative_eq!(cdf_at_half, 0.423, epsilon = 1e-3);
+        assert_eq!(cdf_at_half, cdf_at_two);
 
         // CDF at negative value
         let cdf_at_neg = poisson.cdf(-1.0);
@@ -601,5 +633,41 @@ mod tests {
             let cdf_k = poisson.cdf(k);
             assert!(cdf_k >= p - 1e-10, "large mu p={p}: CDF(k)={cdf_k} < p");
         }
+    }
+
+    /// The entropy was an approximation that is off by 1% here and negative for a small mean.
+    /// References: direct summation with mpmath.
+    #[test]
+    fn test_poisson_entropy() {
+        for (mu, want) in [
+            (0.01_f64, 0.056086311342591011),
+            (3.0_f64, 1.9314701981485689),
+            (1000.0_f64, 4.8727327976428506),
+            (20000.0_f64, 6.3706781427018968),
+        ] {
+            let poisson = Poisson::new(mu, 0.0).expect("valid parameter");
+            assert_relative_eq!(poisson.entropy(), want, max_relative = 1e-13);
+        }
+    }
+
+    /// References: mpmath (regularized incomplete gamma function)
+    #[test]
+    fn test_poisson_cdf_references() {
+        for (mu, k, want) in [
+            (3.0_f64, 2.0, 0.42319008112684352),
+            (3.0_f64, 4.0, 0.81526324452377207),
+            (1000000.0_f64, 999000.0, 0.15877629981172561),
+            (1000000.0_f64, 1000500.0, 0.69168243654521017),
+            (900.0_f64, 600.0, 1.1284328796934705e-26),
+            (0.1_f64, 0.0, 0.90483741803595957),
+        ] {
+            let poisson = Poisson::new(mu, 0.0).expect("valid parameter");
+            assert_relative_eq!(poisson.cdf(k), want, max_relative = 2e-13);
+            let quantile = poisson.ppf(want * (1.0 - 1e-9)).expect("ppf");
+            assert_eq!(quantile, k);
+        }
+        let poisson = Poisson::new(3.0, 0.0).expect("valid parameter");
+        assert_eq!(poisson.cdf(f64::INFINITY), 1.0);
+        assert!(poisson.cdf(f64::NAN).is_nan());
     }
 }
